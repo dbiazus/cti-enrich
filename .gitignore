@@ -1,0 +1,45 @@
+# Python and virtual environments
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.coverage
+
+# Secrets and machine-local configuration
+.env
+.env.*
+*.key
+*.pem
+*.p12
+*.pfx
+
+# Local datasets / input lists / investigation outputs
+/data/
+/private/
+/inputs/
+/outputs/
+/cache/
+.cti-cache/
+cti-cache/
+cti-enrich-cache/
+*.csv
+*.csv.gz
+*.tsv
+*.tsv.gz
+*.jsonl
+*.manifest.json
+*.txt
+!requirements.txt
+*.zip
+*.gz
+
+# Editor / platform artifacts
+.DS_Store
+.vscode/
+.idea/
+*.json
+*.xlsx
+*.parquet
+*.sqlite*
+*.pcap*
