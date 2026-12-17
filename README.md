@@ -131,7 +131,7 @@ python3 cti_enrich.py ips.txt --auto-source ipsum --auto-source ip2asn
 
 The default persistent cache is `$XDG_CACHE_HOME/cti-enrich`, or `~/.cache/cti-enrich` when that variable is unset. Use `--cache-dir PATH` to choose an alternative. On Linux, a tmpfs directory such as `/dev/shm/cti-enrich` can be used when persistence is not wanted and sufficient memory is available.
 
-Freshness means **time since retrieval**, not the age or validity of individual observations. When a feed carries its own update date, the manifest also records `publisher_updated_utc` and `publisher_freshness`: content already older than `--max-publisher-age-hours` (default 168) when fetched is `STALE`, triggers a warning and is listed in `publisher_stale_sources`. It is still used. Feeds without a date are `UNKNOWN`. Offline mode may use stale verified snapshots and labels them accordingly. The default online mode does not fall back to stale snapshots unless explicitly authorized by `--stale-if-error`. Failed, missing or malformed automatic feeds are reported as unavailable; `--strict-downloads` changes that acquisition behavior to fail the run. A feed that is empty or contains only a header is treated as unavailable during download validation, even if a publisher legitimately has no indicators at that moment.
+Freshness means **time since retrieval**, not the age or validity of individual observations. When a feed carries its own update date, the manifest also records `publisher_updated_utc` and `publisher_freshness`: content already older than `--max-publisher-age-hours` (default 168) when fetched is `STALE`, triggers a warning and is listed in `publisher_stale_sources`. It is still used. CAIDA dates come from the snapshot file name, and snapshots requested with `--bgp-date` are `PINNED_DATE`. Feeds without a date are `UNKNOWN`. Offline mode may use stale verified snapshots and labels them accordingly. The default online mode does not fall back to stale snapshots unless explicitly authorized by `--stale-if-error`. Failed, missing or malformed automatic feeds are reported as unavailable; `--strict-downloads` changes that acquisition behavior to fail the run. A feed that is empty or contains only a header is treated as unavailable during download validation, even if a publisher legitimately has no indicators at that moment.
 
 ### Persistent SQLite indexes
 
@@ -441,15 +441,13 @@ jq -c 'select(.local_threatfox_status == "MATCH") |
    first_seen: .local_threatfox_first_seen_utc,
    last_seen: .local_threatfox_last_seen_utc,
    confidence: .local_threatfox_confidence_level,
-   reporters: .local_threatfox_reporter,
-   snapshot: .local_threatfox_sha256}' results.jsonl
+   reporters: .local_threatfox_reporter}' results.jsonl
 
 # URLhaus: IP-literal URL host records, without visiting the URLs.
 jq -c 'select(.local_urlhaus_status == "MATCH") |
   {ip, records: .local_urlhaus_record_count,
    threat: .local_urlhaus_threat,
-   last_online: .local_urlhaus_last_online,
-   snapshot: .local_urlhaus_sha256}' results.jsonl
+   last_online: .local_urlhaus_last_online}' results.jsonl
 
 # Spamhaus: matching prefixes and published SBL IDs, by family.
 jq -c 'select(.feed_spamhaus4_status == "MATCH" or
@@ -735,7 +733,7 @@ The stable core includes:
 | `matched_sources` | Sorted, pipe-delimited matched threat-evidence source labels |
 | `processed_utc` | UTC processing timestamp (blank with `--stable-output`) |
 
-The remaining columns are source-prefixed attributes: for example, `feed_ipsum_list_count`, `network_ip2asn_asn`, `local_bgp_bgp4_prefix`, and `local_threatfox_tags`. They include each source's match status and, where available, the snapshot digest. BGP status is `OBSERVED` or `NOT_OBSERVED_IN_SNAPSHOT`; other assessed sources use `MATCH` or `NO_MATCH_IN_SNAPSHOT`. Unavailable automatic sources use `UNAVAILABLE`, with their source-specific value columns present but blank.
+The remaining columns are source-prefixed attributes: for example, `feed_ipsum_list_count`, `network_ip2asn_asn`, `local_bgp_bgp4_prefix`, and `local_threatfox_tags`. They include each source's match status. Snapshot digests are recorded once per source in the manifest, not repeated in every row, so keep the manifest with the output. BGP status is `OBSERVED` or `NOT_OBSERVED_IN_SNAPSHOT`; other assessed sources use `MATCH` or `NO_MATCH_IN_SNAPSHOT`. Single-family sources (`spamhaus4`, `spamhaus6`, `bgp4`, `bgp6`) use `NOT_APPLICABLE` for addresses of the other family. Unavailable automatic sources use `UNAVAILABLE`, with their source-specific value columns present but blank.
 
 Multiple values are aggregated as sorted, pipe-delimited strings. This is a summary rather than a lossless record-by-record relationship; use the original publisher snapshot when detailed provenance is needed. CSV escapes formula-like string values; JSONL preserves original string values and JSON types. Treat both outputs as untrusted data, not executable instructions.
 
@@ -770,7 +768,7 @@ merges equal-specificity origins. Duplicate source records retain their original
 semantics and source counts. Query batches of up to 512 target IPs are joined
 against snapshot-specific primary keys, using only prefix lengths present in
 that source. All evidence classification and output aggregation remain
-deterministic. The output has 93 columns with all automatic sources selected.
+deterministic. The output has 77 columns with all automatic sources selected.
 
 The optional scan engine uses a target-only sorted integer index,
 binary search for range matches, and exact-match dictionaries. Both engines

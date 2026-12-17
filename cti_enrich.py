@@ -515,6 +515,10 @@ PROVIDERS = {
 }
 
 
+# Sources that publish a single address family.
+SOURCE_FAMILY = {'feed_spamhaus4': 4, 'feed_spamhaus6': 6, 'local_bgp_bgp4': 4, 'local_bgp_bgp6': 6}
+
+
 def provider_count(labels):
     """Count distinct publishers behind matched labels; unmapped labels count alone."""
     return len({PROVIDERS.get(label, label) for label in labels})
@@ -762,7 +766,7 @@ def publisher_date(path, fmt):
 
     def stamp(value):
         """Parse ISO 8601 or RFC 2822 text as an aware UTC datetime."""
-        value = re.sub(r'\s*(?:UTC|Z)$', '', value.strip())
+        value = re.sub(r'\s*(?:UTC|\(UTC\)|Z)$', '', value.strip())
         try:
             when = datetime.fromisoformat(value)
         except ValueError:
@@ -793,18 +797,29 @@ def publisher_date(path, fmt):
     return None
 
 
-def publisher_freshness(path, fmt, fetched_utc, max_hours):
+def snapshot_date(filename):
+    """Read the UTC time in a CAIDA file name, or None if it has none."""
+    found = re.search(r'-(\d{8}-\d{4})\.pfx2as', filename or '')
+    try:
+        return datetime.strptime(found[1], '%Y%m%d-%H%M').replace(tzinfo=timezone.utc) if found else None
+    except ValueError:
+        return None
+
+
+def publisher_freshness(path, record, max_hours, pinned=False):
     """Describe how old the publisher's content already was when fetched.
 
     This complements freshness(), which only measures time since download.
     Comparing against fetched_utc, not the current time, keeps replays stable.
-    State is FRESH, STALE or UNKNOWN (no publisher date or retrieval time).
+    CAIDA files carry no internal date, so their recorded name supplies it.
+    State is FRESH, STALE, UNKNOWN (no publisher date or retrieval time), or
+    PINNED_DATE when an old BGP snapshot was requested on purpose.
     """
-    published = publisher_date(path, fmt)
+    published = publisher_date(path, record['format']) or snapshot_date(record.get('snapshot_filename'))
     age = None
-    if published is not None and fetched_utc:
+    if published is not None and record.get('fetched_utc'):
         try:
-            fetched = datetime.fromisoformat(fetched_utc)
+            fetched = datetime.fromisoformat(record['fetched_utc'])
             # Small negative ages are clock skew between publisher and host.
             age = max(0.0, (fetched - published).total_seconds() / 3600)
         except (ValueError, TypeError):
@@ -812,7 +827,9 @@ def publisher_freshness(path, fmt, fetched_utc, max_hours):
     return {
         'publisher_updated_utc': published.isoformat() if published else None,
         'publisher_age_hours': round(age, 3) if age is not None else None,
-        'publisher_freshness': 'UNKNOWN' if age is None else 'STALE' if age > max_hours else 'FRESH',
+        'publisher_freshness': (
+            'UNKNOWN' if age is None else 'PINNED_DATE' if pinned else 'STALE' if age > max_hours else 'FRESH'
+        ),
         'max_publisher_age_hours': max_hours,
     }
 
@@ -1341,8 +1358,9 @@ def acquire_auto(args):
                     formats[name] = fmt
             record = {
                 **record,
+                # Snapshots fetched with --bgp-date are cached as NAME_YYYY-MM-DD-...
                 **publisher_freshness(
-                    path, record['format'], record.get('fetched_utc'), args.max_publisher_age_hours
+                    path, record, args.max_publisher_age_hours, pinned=path.name.startswith(name + '_')
                 ),
             }
             sources[label] = record
@@ -1480,20 +1498,20 @@ def auto_fields(label):
     The status suffix is set separately by the caller.
     """
     if label == 'network_ip2asn':
-        return ('sha256', *IP2ASN_FIELDS)
+        return IP2ASN_FIELDS
     if label == 'network_aws_ranges':
-        return ('sha256', *AWS_FIELDS)
+        return AWS_FIELDS
     if label.startswith('local_bgp_'):
-        return ('sha256', 'prefix', 'origins')
+        return ('prefix', 'origins')
     if label == 'local_threatfox':
-        return ('sha256', 'record_count', *IOC_FIELDS['threatfox'], 'reference_domains')
+        return ('record_count', *IOC_FIELDS['threatfox'], 'reference_domains')
     if label == 'local_urlhaus':
-        return ('sha256', 'record_count', *IOC_FIELDS['urlhaus'])
+        return ('record_count', *IOC_FIELDS['urlhaus'])
     if label == 'feed_ipsum':
-        return ('sha256', 'matched_prefixes', 'list_count')
+        return ('matched_prefixes', 'list_count')
     if label in ('feed_spamhaus4', 'feed_spamhaus6'):
-        return ('sha256', 'matched_prefixes', 'sbl_id', 'rir')
-    return ('sha256', 'matched_prefixes')
+        return ('matched_prefixes', 'sbl_id', 'rir')
+    return ('matched_prefixes',)
 
 
 def main():
@@ -1717,7 +1735,7 @@ def run(args, p):
 
     manifest = {
         'version': VERSION,
-        'schema_version': '2.1',
+        'schema_version': '3.0',
         'python_version': sys.version.split()[0],
         'processed_utc': utc(),
         'sources': {},
@@ -1793,11 +1811,10 @@ def run(args, p):
                 records[ip] = r
         if headers is None:
             raise ValueError(f'{path}: empty attribute file')
-        digest = meta(label, path, records=len(seen), matched=len(records), kind='context')
+        meta(label, path, records=len(seen), matched=len(records), kind='context')
         for ip, row in rows.items():
             match = records.get(ip)
             row[f'{label}_coverage'] = 'ROW_PRESENT' if match is not None else 'NOT_COVERED'
-            row[f'{label}_file_sha256'] = digest
             for col in headers:
                 dest = f'{label}_{col}'
                 if dest in row:
@@ -1815,7 +1832,6 @@ def run(args, p):
         for ip, row in rows.items():
             match = found.get(ip, {})
             row[label + '_status'] = 'MATCH' if match else 'NO_MATCH_IN_SNAPSHOT'
-            row[label + '_sha256'] = digest
             for field in fields:
                 row[label + '_' + field] = pack(match.get(field, ()))
     newmatches = defaultdict(set)
@@ -1829,7 +1845,6 @@ def run(args, p):
             )
             for ip, row in rows.items():
                 row[label + '_status'] = 'MATCH' if ip in found else 'NO_MATCH_IN_SNAPSHOT'
-                row[label + '_sha256'] = digest
                 row[label + '_matched_prefixes'] = pack(found.get(ip, ()))
                 if fmt == 'ipsum':
                     row[label + '_list_count'] = (
@@ -1851,7 +1866,6 @@ def run(args, p):
             row[label + '_status'] = 'OBSERVED' if match else 'NOT_OBSERVED_IN_SNAPSHOT'
             row[label + '_prefix'] = str(match[0]) if match else ''
             row[label + '_origins'] = pack(match[1]) if match else ''
-            row[label + '_sha256'] = digest
     for kind, path in [('threatfox', args.threatfox), ('urlhaus', args.urlhaus)]:
         if not path:
             continue
@@ -1869,7 +1883,6 @@ def run(args, p):
             rec = found.get(ip, [])
             row[label + '_status'] = 'MATCH' if rec else 'NO_MATCH_IN_SNAPSHOT'
             row[label + '_record_count'] = len(rec)
-            row[label + '_sha256'] = digest
             for field in IOC_FIELDS[kind]:
                 row[label + '_' + field] = pack(r[field] for r in rec)
             if kind == 'threatfox':
@@ -1895,6 +1908,10 @@ def run(args, p):
             row[label + '_status'] = 'UNAVAILABLE'
             for field in auto_fields(label):
                 row.setdefault(label + '_' + field, '')
+        for label, family in SOURCE_FAMILY.items():
+            # A hit always stands: a manual file may reuse one of these names.
+            if row['ip_version'] != family and row.get(label + '_status') not in (None, 'MATCH', 'OBSERVED'):
+                row[label + '_status'] = 'NOT_APPLICABLE'
         row['matched_sources'] = pack(newmatches[ip])
         row['matched_source_count'] = len(newmatches[ip])
         row['matched_provider_count'] = provider_count(newmatches[ip])
