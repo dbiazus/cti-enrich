@@ -2,10 +2,13 @@
 """Generic defensive IP intelligence enrichment. Python 3.10+, standard library only.
 Only required input: a list of IPv4/IPv6 addresses (TXT or CSV).
 Downloads publisher bulk snapshots by default, never sends target IPs to third parties.
+Persistent SQLite snapshot indexes are the default; --engine scan retains streaming mode.
 Optional ABUSECH_AUTH_KEY enables authenticated feeds; missing sources stay explicit.
 Review each publisher's terms before professional use or redistribution.
 """
 import argparse
+import sqlite3
+import stat
 import math
 import shutil
 from bisect import bisect_left
@@ -28,7 +31,7 @@ from datetime import datetime, timezone, timedelta, date
 from pathlib import Path
 from urllib.parse import urlsplit, quote
 
-VERSION = '2.0.0'
+VERSION = '3.0.0'
 IP_KEYS = ('ip', 'ip_address', 'address')
 
 def utc():
@@ -325,22 +328,8 @@ def list_matches(path, index, fmt='plain'):
         raise ValueError(f'{path}: empty indicator feed')
     return matches, n, details
 
-def bgp_matches(path, index):
-    """Find the longest observed prefix and origin set per target.
-
-    Parse CAIDA pfx2as rows as prefix, length and origin expression.
-    Merge origins from repeated equally specific matches; ignore default
-    routes. Origin expressions are retained rather than resolving owners.
-
-    Returns:
-        Tuple of target -> (network, set of origin strings) and the
-        number of parsed snapshot rows.
-
-    Raises:
-        ValueError: Empty snapshot or invalid prefix/origin syntax.
-    """
-    matches = {}
-    n = 0
+def parse_bgp_records(path):
+    """Yield validated CAIDA prefix/origin records, including default routes."""
     with text(path) as f:
         for line in f:
             if not line.strip() or line.lstrip().startswith('#'):
@@ -349,18 +338,32 @@ def bgp_matches(path, index):
             net = iplib.ip_network(f'{p}/{length}', strict=True)
             if not re.fullmatch(r'\d+(?:[_,]\d+)*', origins):
                 raise ValueError(f'{path}: unexpected origin syntax')
-            n += 1
-            if not net.prefixlen:
-                continue
-            for ip in index.matching(net):
-                old = matches.get(ip)
-                if old is None or net.prefixlen > old[0].prefixlen:
-                    matches[ip] = (net, set(origins.split('_')))
-                elif net.prefixlen == old[0].prefixlen:
-                    old[1].update(origins.split('_'))
+            yield net, origins
+
+
+def bgp_matches(path, index):
+    """Scan a BGP snapshot, retaining longest prefixes and merging equal origins."""
+    matches = {}
+    n = 0
+    for net, origins in parse_bgp_records(path):
+        n += 1
+        if not net.prefixlen:
+            continue
+        for ip in index.matching(net):
+            add_bgp_match(matches, ip, net, origins)
     if not n:
         raise ValueError(f'{path}: empty BGP feed')
     return matches, n
+
+
+def add_bgp_match(matches, ip, net, origins):
+    """Merge an observed route into the per-IP longest-prefix result."""
+    old = matches.get(ip)
+    if old is None or net.prefixlen > old[0].prefixlen:
+        matches[ip] = (net, set(origins.split('_')))
+    elif net.prefixlen == old[0].prefixlen:
+        old[1].update(origins.split('_'))
+
 
 def ioc_ip(value, kind):
     """Extract the literal IP from a supported indicator type.
@@ -385,25 +388,13 @@ def ioc_ip(value, kind):
         pass
     return None
 
-def abuse_matches(path, targets, kind):
-    """Match local ThreatFox or URLhaus CSV records to target IPs.
+def parse_abuse_records(path, kind):
+    """Yield (literal IP or None, raw record) for each validated abuse.ch CSV row.
 
-    Args:
-        path: Raw publisher CSV or a supported compressed CSV archive.
-        targets: Set of canonical target IP strings.
-        kind: threatfox or urlhaus.
-
-    Returns:
-        Tuple of target-to-record-list mapping and parsed record count.
-        URLhaus matches only IP-literal URL hosts; ThreatFox matches IP
-        indicators only. No DNS or URL requests are made.
-
-    Raises:
-        ValueError: Unexpected field count or empty dataset.
+    Domains and URLs are parsed locally, never resolved or contacted.
+    Non-IP indicators remain in the source record count.
     """
     fields = ('first_seen_utc,ioc_id,ioc_value,ioc_type,threat_type,fk_malware,malware_alias,malware_printable,last_seen_utc,confidence_level,is_compromised,reference,tags,anonymous,reporter' if kind == 'threatfox' else 'id,dateadded,url,url_status,last_online,threat,tags,urlhaus_link,reporter').split(',')
-    found = defaultdict(list)
-    n = 0
     with text(path) as f:
         for row in csv.reader(f, skipinitialspace=True):
             if not row or row[0].lstrip().startswith('#'):
@@ -413,7 +404,6 @@ def abuse_matches(path, targets, kind):
             if len(row) != len(fields):
                 raise ValueError(f'{path}: unexpected CSV field count: {len(row)}')
             r = dict(zip(fields, (v.strip() for v in row)))
-            n += 1
             if kind == 'threatfox':
                 ip = ioc_ip(r['ioc_value'], r['ioc_type'])
             else:
@@ -421,11 +411,21 @@ def abuse_matches(path, targets, kind):
                     ip = address(urlsplit(r['url']).hostname or '')
                 except ValueError:
                     ip = None
-            if ip in targets:
-                found[ip].append(r)
+            yield ip, r
+
+
+def abuse_matches(path, targets, kind):
+    """Scan a local IOC snapshot, keeping matching IP-literal records/counts."""
+    found = defaultdict(list)
+    n = 0
+    for ip, record in parse_abuse_records(path, kind):
+        n += 1
+        if ip in targets:
+            found[ip].append(record)
     if not n:
         raise ValueError(f'{path}: empty IOC dataset')
     return found, n
+
 
 def csv_safe(value):
     # Prevent formula injection when untrusted feed text is opened in Excel.
@@ -655,55 +655,241 @@ def freshness(record, max_hours, pinned=False):
     return {'cache_age_hours': round(age, 3) if age is not None else None,
             'freshness': state, 'max_age_hours': max_hours}
 
-def context_matches(path,index,fmt):
-    """Correlate non-threat network context with requested IPs.
+def parse_context_records(path, fmt):
+    """Yield (start, end, attributes) for IPtoASN or AWS prefix records.
 
-    Args:
-        path: IPtoASN range TSV or AWS IP ranges JSON.
-        index: PrefixIndex for the target list.
-        fmt: ip2asn or aws_ranges.
-
-    Returns:
-        Tuple of target-to-field/value-set mapping and parsed record count.
-
-    Raises:
-        ValueError: Unknown format, empty dataset or malformed range.
-
-    Context matches do not increment the threat-evidence count.
+    Bounds are inclusive ipaddress objects of the same address family. AWS
+    records preserve overlapping service ranges and all original attributes
+    used by v2. Invalid ranges fail rather than generating negative evidence.
     """
-    found = defaultdict(lambda: defaultdict(set))
-    n=0
     with text(path) as f:
-        if fmt=='ip2asn':
+        if fmt == 'ip2asn':
             for line in f:
                 if not line.strip() or line.startswith('#'):
                     continue
-                parts=line.rstrip('\r\n').split('\t',4)
-                if len(parts)!=5 or not parts[2].isdigit():
+                parts = line.rstrip('\r\n').split('\t', 4)
+                if len(parts) != 5 or not parts[2].isdigit():
                     raise ValueError('Unexpected IPtoASN TSV row')
-                start,end=iplib.ip_address(parts[0]),iplib.ip_address(parts[1])
-                matched=index.matching_range(start,end)
-                n+=1
-                for ip in matched:
-                    for k,v in zip(('range_start','range_end','asn','country_code','as_description'),parts):
-                        found[ip][k].add(v)
-        elif fmt=='aws_ranges':
-            data=json.load(f)
-            if not isinstance(data.get('prefixes'),list) or not isinstance(data.get('ipv6_prefixes'),list):
+                lo, hi = iplib.ip_address(parts[0]), iplib.ip_address(parts[1])
+                if lo.version != hi.version or int(lo) > int(hi):
+                    raise ValueError('Invalid address range')
+                yield lo, hi, dict(zip(('range_start','range_end','asn','country_code','as_description'), parts))
+        elif fmt == 'aws_ranges':
+            data = json.load(f)
+            if not isinstance(data.get('prefixes'), list) or not isinstance(data.get('ipv6_prefixes'), list):
                 raise ValueError('Unexpected AWS range JSON')
-            for item in data['prefixes']+data['ipv6_prefixes']:
-                net=iplib.ip_network(item.get('ip_prefix') or item.get('ipv6_prefix'),strict=True)
-                n+=1
-                for ip in index.matching(net):
-                    found[ip]['prefix'].add(str(net))
-                    for k in ('region','service','network_border_group'):
-                        if k in item:
-                            found[ip][k].add(str(item[k]))
+            for item in data['prefixes'] + data['ipv6_prefixes']:
+                net = iplib.ip_network(item.get('ip_prefix') or item.get('ipv6_prefix'), strict=True)
+                attrs = {'prefix': str(net)}
+                attrs.update({k: str(item[k]) for k in ('region','service','network_border_group') if k in item})
+                yield net.network_address, net.broadcast_address, attrs
         else:
             raise ValueError('Unknown network context parser')
+
+
+def context_matches(path, index, fmt):
+    """Scan network context ranges and aggregate all matching attributes."""
+    found = defaultdict(lambda: defaultdict(set))
+    n = 0
+    for lo, hi, attrs in parse_context_records(path, fmt):
+        n += 1
+        for ip in index.matching_range(lo, hi):
+            for k, v in attrs.items():
+                found[ip][k].add(v)
     if not n:
         raise ValueError('Empty network context dataset')
-    return found,n
+    return found, n
+
+
+
+# Change this revision whenever the persisted parser or index semantics change.
+INDEX_REVISION = '1'
+
+
+def indexed_records(path, fmt):
+    """Yield one record's CIDR cover and payload for a persistent source index.
+
+    IPtoASN intervals are decomposed into disjoint CIDRs, preserving inclusive
+    boundaries and overlapping independent records. Non-IP IOC records and
+    BGP default routes contribute to the original record count but no keys.
+    """
+    if fmt == 'bgp':
+        for net, origins in parse_bgp_records(path):
+            yield ((net,) if net.prefixlen else ()), [str(net), origins]
+    elif fmt in ('ip2asn', 'aws_ranges'):
+        for lo, hi, attrs in parse_context_records(path, fmt):
+            yield iplib.summarize_address_range(lo, hi), attrs
+    elif fmt in ('threatfox', 'urlhaus'):
+        for ip, record in parse_abuse_records(path, fmt):
+            yield ((iplib.ip_network(ip),) if ip is not None else ()), record
+    else:
+        for net, attrs in parse_feed_records(path, fmt):
+            yield (net,), [str(net), attrs]
+
+
+class SnapshotIndex:
+    """Persistent, rebuildable SQLite indexes keyed by raw SHA-256 and format.
+
+    Each database is derived exclusively from a verified local snapshot;
+    original source bytes remain the replay authority. Build into a private
+    temporary file and atomically publish only after successful ingestion.
+    SQLite BLOB keys represent both IPv4 and IPv6 without integer overflow.
+    Query-only runs open the snapshot read-only and join locally generated
+    candidate prefix keys through a temporary table. Target IPs are not
+    persisted in these indexes or transmitted externally.
+
+    This is a trusted local cache, not a signed database. Delete/rebuild it
+    if local integrity is in doubt. Old snapshots remain for replay.
+    """
+
+    def __init__(self, root, rebuild=False):
+        """Set the derived-index directory and optional forced rebuild policy."""
+        self.root = Path(root) / ('indexes-v' + INDEX_REVISION)
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.rebuild = rebuild
+        self.used = {}
+
+    def _build(self, path, fmt, digest, dest):
+        """Stream a full snapshot into an atomic indexed database."""
+        with atomic_destination(dest) as tmp:
+            db = sqlite3.connect(tmp)
+            try:
+                # The database is disposable until the final atomic rename.
+                db.execute('PRAGMA journal_mode=OFF')
+                db.execute('PRAGMA synchronous=OFF')
+                db.execute('PRAGMA temp_store=MEMORY')
+                db.execute('PRAGMA cache_size=-32768')
+                db.executescript("""
+                    CREATE TABLE metadata(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                    CREATE TABLE evidence(
+                        family INTEGER NOT NULL,
+                        bits INTEGER NOT NULL,
+                        prefix BLOB NOT NULL,
+                        ordinal INTEGER NOT NULL,
+                        payload TEXT NOT NULL,
+                        PRIMARY KEY(family,bits,prefix,ordinal)
+                    ) WITHOUT ROWID;
+                """)
+                record_count = 0
+                key_count = 0
+                lengths = defaultdict(set)
+                batch = []
+                for record_count, (networks, attrs) in enumerate(indexed_records(path, fmt), 1):
+                    payload = None
+                    for net in networks:
+                        if payload is None:
+                            payload = json.dumps(attrs, ensure_ascii=False, separators=(',', ':'))
+                        batch.append((net.version, net.prefixlen, net.network_address.packed,
+                                      record_count, payload))
+                        lengths[net.version].add(net.prefixlen)
+                        key_count += 1
+                        if len(batch) >= 8192:
+                            db.executemany('INSERT INTO evidence VALUES (?,?,?,?,?)', batch)
+                            batch.clear()
+                if batch:
+                    db.executemany('INSERT INTO evidence VALUES (?,?,?,?,?)', batch)
+                if not record_count:
+                    raise ValueError(f'{path}: empty indexed source')
+                # Manual sources might have changed since their initial hash.
+                if sha(path) != digest:
+                    raise ValueError(f'{path}: source changed during index construction')
+                info = {'revision': INDEX_REVISION, 'format': fmt, 'sha256': digest,
+                        'records': record_count, 'keys': key_count,
+                        'lengths': {str(k): sorted(v) for k, v in lengths.items()}}
+                db.execute("INSERT INTO metadata VALUES ('source', ?)", (json.dumps(info),))
+                db.commit()
+            finally:
+                db.close()
+
+    @contextmanager
+    def _open(self, path, fmt, digest):
+        """Open or build a compatible snapshot, refusing invalid metadata."""
+        dest = self.root / f'{fmt}-{digest}.sqlite3'
+        cache_key = (fmt, digest)
+        status = 'HIT'
+        if not dest.is_file() or (self.rebuild and cache_key not in self.used):
+            print(f'[index:{fmt}] BUILD {digest[:12]}', file=sys.stderr, flush=True)
+            self._build(path, fmt, digest, dest)
+            status = 'BUILT'
+        db = sqlite3.connect(dest.resolve().as_uri() + '?mode=ro', uri=True)
+        try:
+            row = db.execute("SELECT value FROM metadata WHERE key='source'").fetchone()
+            info = json.loads(row[0]) if row else {}
+            if (info.get('revision') != INDEX_REVISION or info.get('format') != fmt or
+                    info.get('sha256') != digest or not isinstance(info.get('records'), int) or
+                    info['records'] <= 0 or not isinstance(info.get('keys'), int) or
+                    info['keys'] < 0 or not isinstance(info.get('lengths'), dict) or
+                    any(v not in ('4', '6') or not isinstance(bits, list) or
+                        any(not isinstance(b, int) or not 0 <= b <= (32 if v == '4' else 128) for b in bits)
+                        for v, bits in info.get('lengths', {}).items())):
+                raise ValueError(f'Invalid derived index {dest.name}; rerun with --rebuild-index')
+            self.used[cache_key] = {'status': status, 'file': dest.name,
+                                    'bytes': dest.stat().st_size,
+                                    'records': info['records'], 'keys': info['keys']}
+            print(f'[index:{fmt}] {status} | {info["records"]} records', file=sys.stderr, flush=True)
+            yield db, info
+        finally:
+            db.close()
+
+    def match(self, path, fmt, digest, ips):
+        """Return v2-compatible correlation results from an indexed snapshot.
+
+        Generate only the prefix lengths actually present in the source.
+        A bounded TEMP table of candidate keys drives indexed lookups, with
+        no full source scan. Each IPtoASN interval is covered by disjoint
+        CIDRs, so a given source record can match a given IP only once.
+        """
+        if fmt == 'bgp':
+            found = {}
+        elif fmt in ('ip2asn', 'aws_ranges'):
+            found = defaultdict(lambda: defaultdict(set))
+        elif fmt in ('threatfox', 'urlhaus'):
+            found = defaultdict(list)
+        else:
+            found = defaultdict(set)
+        details = defaultdict(lambda: defaultdict(set))
+        with self._open(path, fmt, digest) as (db, info):
+            db.execute('PRAGMA temp_store=MEMORY')
+            db.execute('CREATE TEMP TABLE candidates(target INTEGER, family INTEGER, bits INTEGER, prefix BLOB)')
+            for base in range(0, len(ips), 512):
+                subset = ips[base:base+512]
+                def candidate_rows():
+                    """Generate packed prefix keys for this batch of canonical addresses."""
+                    for idx, ip in enumerate(subset):
+                        a = iplib.ip_address(ip)
+                        width = a.max_prefixlen
+                        value = int(a)
+                        for bits in info['lengths'].get(str(a.version), []):
+                            shift = width - bits
+                            yield idx, a.version, bits, ((value >> shift) << shift).to_bytes(width // 8, 'big')
+                db.executemany('INSERT INTO candidates VALUES (?,?,?,?)', candidate_rows())
+                # CROSS JOIN deliberately preserves the TEMP table as the outer
+                # loop; the composite primary key supplies each exact lookup.
+                for idx, raw in db.execute("""
+                    SELECT c.target, e.payload FROM candidates c
+                    CROSS JOIN evidence e
+                    WHERE e.family=c.family AND e.bits=c.bits AND e.prefix=c.prefix
+                """):
+                    ip = subset[idx]
+                    payload = json.loads(raw)
+                    if fmt == 'bgp':
+                        net, origins = payload
+                        add_bgp_match(found, ip, iplib.ip_network(net), origins)
+                    elif fmt in ('ip2asn', 'aws_ranges'):
+                        for k, v in payload.items():
+                            found[ip][k].add(v)
+                    elif fmt in ('threatfox', 'urlhaus'):
+                        found[ip].append(payload)
+                    else:
+                        net, attrs = payload
+                        found[ip].add(net)
+                        for k, v in attrs.items():
+                            if v not in (None, ''):
+                                details[ip][k].add(str(v))
+                db.execute('DELETE FROM candidates')
+        if fmt in ('bgp', 'ip2asn', 'aws_ranges', 'threatfox', 'urlhaus'):
+            return found, info['records']
+        return found, info['records'], details
 
 
 class Cache:
@@ -1036,9 +1222,12 @@ def main():
     optional local datasets; spool stdin to a temporary file if necessary.
     """
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument('--version', action='version', version=VERSION)
     p.add_argument('input', type=Path, help='TXT/CSV IP list, with or without header; - for stdin')
     p.add_argument('-o','--output', type=Path, help='Output file (default INPUT.enriched.csv/jsonl), or - for stdout')
     p.add_argument('--output-format', choices=('csv','jsonl'), default='csv')
+    p.add_argument('--engine', choices=('sqlite','scan'), default='sqlite', help='Persistent indexes (default), or streaming v2-style scan')
+    p.add_argument('--rebuild-index', action='store_true', help='Regenerate derived indexes from selected verified source snapshots')
     p.add_argument('--stable-output', action='store_true', help='Leave runtime timestamp blank in rows; retain it in manifest')
     p.add_argument('--feed', action='append', type=pair, default=[], help='Local reputation/behavioral IP or CIDR list, NAME=PATH; repeatable')
     p.add_argument('--feed-format', action='append', type=feed_format, default=[], help='Parser for a manual --feed: NAME=FORMAT')
@@ -1062,6 +1251,8 @@ def main():
     p.add_argument('--bgp-date', type=date.fromisoformat, help='Optional UTC date for CAIDA snapshot (nearest available day on or before date)')
     args = p.parse_args()
     args.network_sources=[]
+    if args.rebuild_index and args.engine != 'sqlite':
+        p.error('--rebuild-index requires the sqlite engine')
     if (args.refresh or args.auto_source or args.strict_downloads or args.bgp_date) and not args.auto:
         p.error('Automatic acquisition options require --auto')
     if args.refresh and args.offline: p.error('--refresh conflicts with --offline')
@@ -1107,7 +1298,10 @@ def run(args,p):
     as safety or assigning incident attribution.
     """
     ips, input_stats = load_input(args.input)
-    if args.auto and any(x is not None and x.resolve().is_relative_to(args.cache_dir.resolve()) for x in (args.output,args.manifest) if x != Path('-')):
+    for destination in (args.output, args.manifest):
+        if destination is not None and destination != Path('-') and destination.exists() and not stat.S_ISREG(destination.stat().st_mode):
+            p.error('Output and manifest must be regular files; use -o - with shell redirection for device files')
+    if (args.auto or args.engine == 'sqlite') and any(x is not None and x.resolve().is_relative_to(args.cache_dir.resolve()) for x in (args.output,args.manifest) if x != Path('-')):
         p.error('Output and manifest must be outside the dataset cache')
     paths = [args.input,args.threatfox,args.urlhaus,args.replay_manifest] + [x[1] for x in args.feed+args.report+args.bgp+args.attributes]
     paths = [x.resolve() for x in paths if x is not None]
@@ -1116,9 +1310,20 @@ def run(args,p):
     auto_meta, unavailable, formats = acquire_auto(args) if args.auto else ({},{},{})
     formats.update(args.manual_formats)
     targets = set(ips)
+    store = SnapshotIndex(args.cache_dir, args.rebuild_index) if args.engine == 'sqlite' else None
+
+    def source_digest(label, path):
+        """Reuse verified automatic digests or hash a manual local snapshot."""
+        return auto_meta.get(label, {}).get('sha256') or sha(path)
+
+    def correlate(label, path, fmt, scan):
+        """Dispatch to a persistent index or the original streaming algorithm."""
+        digest = source_digest(label, path)
+        result = store.match(path, fmt, digest, ips) if store is not None else scan()
+        return digest, result
     manifest = {'version':VERSION,'schema_version':'2.0','python_version':sys.version.split()[0],'processed_utc':utc(),'sources':{},'limitations':['Only fixed publisher bulk downloads when enabled; no per-target requests or active probing.','Source match is not proof of malicious behavior.','Source overlap is not source independence.','Network ownership and routing context are not threat evidence.','No source match is not evidence of safety.']}
     manifest['unavailable_sources']=unavailable
-    def meta(name, path, **kw):
+    def meta(name, path, digest=None, **kw):
         """Register a source digest and metadata, rejecting duplicate labels.
 
         Reuse the verified automatic-source digest when possible; otherwise
@@ -1126,13 +1331,14 @@ def run(args,p):
         """
         if name in manifest['sources']:
             raise ValueError(f'Duplicate source label: {name}')
-        h = auto_meta.get(name,{}).get('sha256') or sha(path)
+        h = digest or source_digest(name, path)
         manifest['sources'][name] = {**auto_meta.get(name,{}),'file':Path(path).name,'sha256':h,**kw}
         return h
     manifest['settings']={'offline':args.offline or not args.auto,'auto':args.auto,'refresh':args.refresh,
                           'max_age_hours':args.max_age_hours,'source_max_ages':args.source_max_ages,
                           'stale_if_error':args.stale_if_error,'output_format':args.output_format,
-                          'stable_output':args.stable_output,'manual_formats':args.manual_formats}
+                          'stable_output':args.stable_output,'manual_formats':args.manual_formats,
+                          'engine':args.engine,'index_revision':INDEX_REVISION if store is not None else None}
     meta('input', args.input)
     if args.replay_manifest:
         meta('replay_manifest',args.replay_manifest)
@@ -1175,8 +1381,8 @@ def run(args,p):
     index = PrefixIndex(ips)
     for name,path,fmt in args.network_sources:
         label='network_'+name
-        found,n=context_matches(path,index,fmt)
-        digest=meta(label,path,records=n,matched=len(found),kind='context',format=fmt)
+        digest,(found,n)=correlate(label,path,fmt,lambda: context_matches(path,index,fmt))
+        meta(label,path,digest=digest,records=n,matched=len(found),kind='context',format=fmt)
         fields=('range_start','range_end','asn','country_code','as_description') if fmt=='ip2asn' else ('prefix','region','service','network_border_group')
         for ip,row in rows.items():
             match=found.get(ip,{})
@@ -1189,8 +1395,8 @@ def run(args,p):
         for name,path in sources:
             label=prefix+name
             fmt = formats.get(name, 'plain') if prefix=='feed_' else 'plain'
-            found,n,details=list_matches(path,index,fmt)
-            digest=meta(label,path,records=n,matched=len(found),kind=prefix.rstrip('_'), format=fmt)
+            digest,(found,n,details)=correlate(label,path,fmt,lambda: list_matches(path,index,fmt))
+            meta(label,path,digest=digest,records=n,matched=len(found),kind=prefix.rstrip('_'), format=fmt)
             for ip,row in rows.items():
                 row[label+'_status']='MATCH' if ip in found else 'NO_MATCH_IN_SNAPSHOT'
                 row[label+'_sha256']=digest
@@ -1204,8 +1410,8 @@ def run(args,p):
                     newmatches[ip].add(label)
     for name,path in args.bgp:
         label='local_bgp_'+name
-        found,n=bgp_matches(path,index)
-        digest=meta(label,path,records=n,matched=len(found),kind='context')
+        digest,(found,n)=correlate(label,path,'bgp',lambda: bgp_matches(path,index))
+        meta(label,path,digest=digest,records=n,matched=len(found),kind='context')
         for ip,row in rows.items():
             match=found.get(ip)
             row[label+'_status']='OBSERVED' if match else 'NOT_OBSERVED_IN_SNAPSHOT'
@@ -1215,8 +1421,8 @@ def run(args,p):
     for kind,path in [('threatfox',args.threatfox),('urlhaus',args.urlhaus)]:
         if not path: continue
         label='local_'+kind
-        found,n=abuse_matches(path,targets,kind)
-        digest=meta(label,path,records=n,matched=len(found),match_scope='IP literal only; no DNS or access to listed services')
+        digest,(found,n)=correlate(label,path,kind,lambda: abuse_matches(path,targets,kind))
+        meta(label,path,digest=digest,records=n,matched=len(found),match_scope='IP literal only; no DNS or access to listed services')
         for ip,row in rows.items():
             rec=found.get(ip,[])
             row[label+'_status']='MATCH' if rec else 'NO_MATCH_IN_SNAPSHOT'
@@ -1256,6 +1462,8 @@ def run(args,p):
     for label in unavailable:
         source_summary[label]={'status':'UNAVAILABLE'}
     manifest['source_summary']=source_summary
+    if store is not None:
+        manifest['derived_indexes']={f'{fmt}:{digest}': info for (fmt,digest),info in store.used.items()}
     manifest['evidence_groups']=dict(Counter(row['public_evidence_status'] for row in rows.values()))
     manifest['limitations'].extend([
         'Cache freshness is time since retrieval, not necessarily time since publisher observation.',
@@ -1288,5 +1496,5 @@ def run(args,p):
 if __name__=='__main__':
     try:
         main()
-    except (ValueError,OSError,csv.Error,zipfile.BadZipFile,EOFError) as exc:
+    except (ValueError,OSError,csv.Error,zipfile.BadZipFile,EOFError,sqlite3.Error) as exc:
         sys.exit(f'ERROR: {exc}')
