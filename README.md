@@ -1,6 +1,6 @@
 # CTI Enrich
 
-Version 3.0.0 — a standalone, defensive IP intelligence enrichment utility for Python 3.10+. The default engine uses persistent SQLite indexes without changing the v2 row schema.
+Version 4.0.0 — a standalone, defensive IP intelligence enrichment utility for Python 3.10+. The default engine uses persistent SQLite indexes.
 
 **Input:** a list of IPv4 and/or IPv6 addresses.  
 **Output:** one enriched record per unique IP, with source-specific evidence, network context, and an audit manifest.
@@ -44,9 +44,9 @@ Example input (`ips.txt`), using addresses reserved for documentation:
 2001:db8::42
 ```
 
-Or provide a CSV with an IP column named `ip`, `ip_address`, or `address` (case-insensitive). Comma and semicolon delimiters are supported for the main input. A headerless one-column list is also accepted. Extra CSV columns are ignored; blank and comment rows are skipped. Invalid addresses cause an error rather than being silently discarded. Duplicate canonical addresses are consolidated, including equivalent IPv6 representations.
+Or provide a CSV with an IP column named `ip`, `ip_address`, or `address` (case-insensitive). Comma and semicolon delimiters are supported for the main input. A headerless one-column list is also accepted. Extra CSV columns are ignored; blank and comment rows are skipped. Invalid addresses cause an error rather than being silently discarded. Duplicate canonical addresses are consolidated, including equivalent IPv6 representations. IPv4-mapped IPv6 such as `::ffff:192.0.2.10` is converted to IPv4; the manifest reports how many rows were converted as `ipv4_mapped_rows`.
 
-The first online run may download substantial datasets and build local indexes, with additional CPU time and disk consumption. Subsequent runs reuse verified cache snapshots and their matching indexes until a refresh selects new content. Existing v2 snapshot caches are reused automatically; migration does not require a new download. The two default outputs are:
+The first online run may download substantial datasets and build local indexes, with additional CPU time and disk consumption. Subsequent runs reuse verified cache snapshots and their matching indexes until a refresh selects new content. The two default outputs are:
 
 - `ips.enriched.csv` — UTF-8 with BOM, one row per unique address, ordered numerically within each IP family.
 - `ips.enriched.manifest.json` — source hashes, retrieval timestamps, coverage, settings, output hash, and limitations.
@@ -131,25 +131,26 @@ python3 cti_enrich.py ips.txt --auto-source ipsum --auto-source ip2asn
 
 The default persistent cache is `$XDG_CACHE_HOME/cti-enrich`, or `~/.cache/cti-enrich` when that variable is unset. Use `--cache-dir PATH` to choose an alternative. On Linux, a tmpfs directory such as `/dev/shm/cti-enrich` can be used when persistence is not wanted and sufficient memory is available.
 
-Freshness means **time since retrieval**, not the age or validity of individual observations. Offline mode may use stale verified snapshots and labels them accordingly. The default online mode does not fall back to stale snapshots unless explicitly authorized by `--stale-if-error`. Failed, missing or malformed automatic feeds are reported as unavailable; `--strict-downloads` changes that acquisition behavior to fail the run. A feed that is empty or contains only a header is treated as unavailable during download validation, even if a publisher legitimately has no indicators at that moment.
+Freshness means **time since retrieval**, not the age or validity of individual observations. When a feed carries its own update date, the manifest also records `publisher_updated_utc` and `publisher_freshness`: content already older than `--max-publisher-age-hours` (default 168) when fetched is `STALE`, triggers a warning and is listed in `publisher_stale_sources`. It is still used. Feeds without a date are `UNKNOWN`. Offline mode may use stale verified snapshots and labels them accordingly. The default online mode does not fall back to stale snapshots unless explicitly authorized by `--stale-if-error`. Failed, missing or malformed automatic feeds are reported as unavailable; `--strict-downloads` changes that acquisition behavior to fail the run. A feed that is empty or contains only a header is treated as unavailable during download validation, even if a publisher legitimately has no indicators at that moment.
 
-### Persistent SQLite indexes (v3)
+### Persistent SQLite indexes
 
 The default engine creates one derived SQLite database per parser format and
-raw snapshot SHA-256 under `CACHE_DIR/indexes-v1/`. Unchanged source bytes
+raw snapshot SHA-256 under `CACHE_DIR/indexes-v2/`. Unchanged source bytes
 reuse the same database, regardless of the number of IPs being investigated.
 New content is indexed once; prior raw snapshots and indexes remain available
-for replay. First-run indexing may take longer than a streaming scan.
+for replay. Building an index takes longer than one streaming scan, so for a
+single run per snapshot (for example, a daily job) `--engine scan` is faster.
 
 ```bash
-# First run against existing v2 cache: build indexes locally.
+# First run against cached snapshots: build indexes locally.
 python3 cti_enrich.py ips.txt --offline --stable-output -o indexed.csv
 
 # Warm query: no source reparsing.
 python3 cti_enrich.py ips.txt --offline --stable-output -o warm.csv
 cmp indexed.csv warm.csv
 
-# Reference streaming mode without building or opening SQLite indexes.
+# Streaming mode without building or opening SQLite indexes.
 python3 cti_enrich.py ips.txt --offline --engine scan --stable-output -o scan.csv
 cmp indexed.csv scan.csv
 
@@ -730,6 +731,7 @@ The stable core includes:
 | `public_evidence_status` | `MATCH_REPORTED`, `NO_MATCH_IN_ASSESSED_SOURCES`, or `NOT_ASSESSED` |
 | `threat_source_coverage` | Run-level coverage: `ASSESSED`, `PARTIAL`, `UNAVAILABLE`, or `NOT_REQUESTED` |
 | `matched_source_count` | Number of matched threat-evidence source labels |
+| `matched_provider_count` | Same matches, counting each publisher once (Spamhaus, abuse.ch, blocklist.de). IPsum aggregates other lists and may still overlap them |
 | `matched_sources` | Sorted, pipe-delimited matched threat-evidence source labels |
 | `processed_utc` | UTC processing timestamp (blank with `--stable-output`) |
 
@@ -768,13 +770,11 @@ merges equal-specificity origins. Duplicate source records retain their original
 semantics and source counts. Query batches of up to 512 target IPs are joined
 against snapshot-specific primary keys, using only prefix lengths present in
 that source. All evidence classification and output aggregation remain
-deterministic. The output schema remains 2.0 (92 columns with all automatic
-sources selected); the program version is 3.0.0.
+deterministic. The output has 93 columns with all automatic sources selected.
 
-The optional scan engine uses the original target-only sorted integer index,
+The optional scan engine uses a target-only sorted integer index,
 binary search for range matches, and exact-match dictionaries. Both engines
-use the same source parsers. The frozen v2 implementation is provided in
-`reference/cti_enrich_v2.py` as an equivalence baseline.
+use the same source parsers and must produce identical output.
 
 Outbound automatic acquisition uses fixed publisher bulk endpoints (and CAIDA listings), HTTPS, bounded downloaded file sizes, and a same-host redirect policy. No per-target DNS, HTTP or port probing is performed by the program. The cache records retrieval provenance, not cryptographic authentication of each publisher's original observations. Keep the cache and replay manifests in trusted local storage.
 
@@ -789,7 +789,7 @@ python3 -m py_compile cti_enrich.py
 
 Tests build synthetic datasets in temporary directories, validate all 16
 automatic adapter paths using a fixture cache, compare stable CSV and JSONL
-bytes against the frozen v2 implementation, check IPv4/IPv6 interval boundaries
+bytes between the SQLite and scan engines, check IPv4/IPv6 interval boundaries
 and overlaps, rebuild behavior, corrupt-index failure, and replay. They do not
 contact external publishers or scan targets.
 
@@ -799,26 +799,11 @@ Run a synthetic offline performance benchmark:
 python3 tests/benchmark_synthetic.py --records 250000 --targets 10000
 ```
 
-This compares the frozen v2 scan with cold and warm v3 lookups across two
-synthetic network-context datasets. It verifies exact output bytes. It is not a
-benchmark of the 16 live feeds or a guarantee of production performance.
+This compares the scan engine with cold and warm SQLite lookups across two
+synthetic network-context datasets and verifies identical output bytes. It is
+not a benchmark of the 16 live feeds or a guarantee of production performance.
 
-To compare against a real, already-owned input list using identical cached
-snapshots without network access:
-
-```bash
-python3 reference/cti_enrich_v2.py ips.txt --offline --stable-output -o v2.csv
-python3 cti_enrich.py ips.txt --offline --stable-output \
-    --replay-manifest v2.manifest.json -o v3.csv
-sha256sum v2.csv v3.csv       # Linux; use shasum -a 256 on macOS
-cmp v2.csv v3.csv
-```
-
-Use the same Python version and cache directory for both commands. Check the
-source coverage and manifest before interpreting a byte-equivalent result;
-equivalence does not imply complete intelligence coverage.
-
-The runtime uses Python 3.10+ syntax and standard-library APIs. This package was validated on Python 3.12; other supported Python versions and operating systems should be covered by downstream CI.
+The runtime uses Python 3.10+ syntax and standard-library APIs. This package was validated on Python 3.11, 3.12 and 3.13; other supported Python versions and operating systems should be covered by downstream CI.
 
 ## Troubleshooting
 
@@ -832,7 +817,7 @@ The runtime uses Python 3.10+ syntax and standard-library APIs. This package was
 | `NOT_REQUESTED` | No threat sources were requested; network-only lookups do not establish reputation. |
 | `STALE_OFFLINE` / `FALLBACK` | The run used older verified source data; inspect its retrieval time. Refresh online when appropriate. |
 | Initial `BUILD` messages take time | Normal first-use indexing; repeat with unchanged snapshots to measure warm-query latency. |
-| Derived SQLite index error | Rerun with `--rebuild-index --offline` while preserving the original raw snapshots. Use `--engine scan` as a reference. |
+| Derived SQLite index error | Rerun with `--rebuild-index --offline` while preserving the original raw snapshots. `--engine scan` works without indexes. |
 | `Permission denied` when using `-o /dev/null` | Output paths use atomic file replacement. Use `-o - > /dev/null` instead; root privileges are not needed. |
 | `jq: command not found` | Install jq separately if desired, or consume JSONL using Python's standard `json` module. |
 | `cmp` reports different output | Check that both runs use the same input, source digests, selected sources, Python version, manual data, output format and `--stable-output`. |
@@ -849,6 +834,8 @@ python3 cti_enrich.py --help
 
 Use the tool for defensive research and authorized security operations. Do not automatically block, accuse, or attribute activity solely on the basis of a public-source match. Review each data provider's terms, attribution requirements, rate limits and commercial-use or redistribution restrictions before downloading, using or sharing its datasets or derived data.
 
-This distribution includes no publisher snapshots or private IP lists. A project-level software license has not been selected; the repository maintainer should choose and add a LICENSE before public distribution. External datasets retain their own terms independently of any software license.
+CTI Enrich is licensed under the [Apache License 2.0](LICENSE). Copyright 2026 Daniel Biazus.
+
+The license covers this software only. No publisher snapshots or private IP lists are included, and external datasets retain their own terms, some of which restrict commercial use.
 
 Never commit API keys, private investigation inputs, cached snapshots, or enriched outputs. The included `.gitignore` provides a starting point but is not a substitute for reviewing staged changes before publishing.

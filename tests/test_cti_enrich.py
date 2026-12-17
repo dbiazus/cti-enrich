@@ -1,3 +1,5 @@
+# Copyright 2026 Daniel Biazus
+# SPDX-License-Identifier: Apache-2.0
 """Offline tests using documentation-range IPs and synthetic source snapshots."""
 
 import csv
@@ -8,21 +10,19 @@ import io
 import ipaddress
 import json
 import os
-from pathlib import Path
+import random
 import subprocess
 import sys
 import tempfile
-import random
-import sqlite3
 import unittest
+import urllib.error
+import zipfile
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
-import zipfile
-
 
 SCRIPT = Path(__file__).resolve().parents[1] / "cti_enrich.py"
-REFERENCE = SCRIPT.parent / "reference" / "cti_enrich_v2.py"
 SPEC = importlib.util.spec_from_file_location("cti_enrich", SCRIPT)
 cti = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(cti)
@@ -69,13 +69,9 @@ class CTIEnrichTests(unittest.TestCase):
             "bytes": len(raw),
             "records": 1,
             "format": fmt,
-            "fetched_utc": (
-                datetime.now(timezone.utc) - timedelta(hours=age_hours)
-            ).isoformat(),
+            "fetched_utc": (datetime.now(timezone.utc) - timedelta(hours=age_hours)).isoformat(),
         }
-        (self.cache / f"{name}.json").write_text(
-            json.dumps(record), encoding="utf-8"
-        )
+        (self.cache / f"{name}.json").write_text(json.dumps(record), encoding="utf-8")
         return digest
 
     def populate_all_sources(self):
@@ -102,36 +98,65 @@ class CTIEnrichTests(unittest.TestCase):
         )
         self.put_snapshot(
             "aws_ranges",
-            json.dumps({
-                "prefixes": [{
-                    "ip_prefix": "192.0.2.0/24",
-                    "region": "fixture",
-                    "service": "AMAZON",
-                    "network_border_group": "fixture",
-                }],
-                "ipv6_prefixes": [],
-            }).encode("utf-8"),
+            json.dumps(
+                {
+                    "prefixes": [
+                        {
+                            "ip_prefix": "192.0.2.0/24",
+                            "region": "fixture",
+                            "service": "AMAZON",
+                            "network_border_group": "fixture",
+                        }
+                    ],
+                    "ipv6_prefixes": [],
+                }
+            ).encode("utf-8"),
         )
         self.put_snapshot(
             "threatfox",
-            zip_csv(csv_bytes([[
-                "2026-01-01", "1", "192.0.2.10:123", "ip:port",
-                "botnet_cc", "unknown", "", "Fixture", "2026-01-02",
-                "75", "False", "https://example.org/", "fixture", "False",
-                "test",
-            ]])),
+            zip_csv(
+                csv_bytes(
+                    [
+                        [
+                            "2026-01-01",
+                            "1",
+                            "192.0.2.10:123",
+                            "ip:port",
+                            "botnet_cc",
+                            "unknown",
+                            "",
+                            "Fixture",
+                            "2026-01-02",
+                            "75",
+                            "False",
+                            "https://example.org/",
+                            "fixture",
+                            "False",
+                            "test",
+                        ]
+                    ]
+                )
+            ),
         )
         self.put_snapshot(
             "urlhaus",
-            csv_bytes([[
-                "1", "2026-01-01", "http://192.0.2.10/example",
-                "offline", "2026-01-02", "malware_download", "fixture",
-                "https://example.org/", "test",
-            ]]),
+            csv_bytes(
+                [
+                    [
+                        "1",
+                        "2026-01-01",
+                        "http://192.0.2.10/example",
+                        "offline",
+                        "2026-01-02",
+                        "malware_download",
+                        "fixture",
+                        "https://example.org/",
+                        "test",
+                    ]
+                ]
+            ),
         )
-        self.put_snapshot(
-            "bgp4", gzip.compress(b"192.0.2.0 24 64496\n198.51.100.0 24 64498\n")
-        )
+        self.put_snapshot("bgp4", gzip.compress(b"192.0.2.0 24 64496\n198.51.100.0 24 64498\n"))
         self.put_snapshot("bgp6", gzip.compress(b"2001:db8:: 32 64497\n"))
 
     def cli(self, *args, **kwargs):
@@ -139,10 +164,13 @@ class CTIEnrichTests(unittest.TestCase):
         env = dict(os.environ)
         env.pop("ABUSECH_AUTH_KEY", None)
         return subprocess.run(
-            [sys.executable, str(SCRIPT), "--cache-dir", str(self.cache),
-             "--offline", *map(str, args)],
-            cwd=self.root, env=env, capture_output=True, text=True,
-            timeout=30, **kwargs,
+            [sys.executable, str(SCRIPT), "--cache-dir", str(self.cache), "--offline", *map(str, args)],
+            cwd=self.root,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            **kwargs,
         )
 
     def rows(self, filename="ips.enriched.csv"):
@@ -203,8 +231,12 @@ class CTIEnrichTests(unittest.TestCase):
         self.assertEqual(first.returncode, 0, first.stderr)
         self.put_snapshot("ipsum", b"198.51.100.20\t9\n")
         replay = self.cli(
-            self.input, "--stable-output", "--replay-manifest",
-            "first.manifest.json", "-o", "replay.csv",
+            self.input,
+            "--stable-output",
+            "--replay-manifest",
+            "first.manifest.json",
+            "-o",
+            "replay.csv",
         )
         self.assertEqual(replay.returncode, 0, replay.stderr)
         self.assertEqual(
@@ -220,8 +252,12 @@ class CTIEnrichTests(unittest.TestCase):
         self.assertEqual(source["freshness"], "STALE")
         self.assertEqual(source["cache_status"], "STALE_OFFLINE")
         failure = self.cli(
-            self.input, "--auto-source", "feodo", "--strict-downloads",
-            "-o", "strict.csv",
+            self.input,
+            "--auto-source",
+            "feodo",
+            "--strict-downloads",
+            "-o",
+            "strict.csv",
         )
         self.assertNotEqual(failure.returncode, 0)
         self.assertFalse((self.root / "strict.csv").exists())
@@ -230,8 +266,14 @@ class CTIEnrichTests(unittest.TestCase):
         feed = self.root / "local.txt"
         feed.write_text("192.0.2.0/24\n", encoding="utf-8")
         result = self.cli(
-            "-", "--no-auto", "--feed", f"fixture={feed}",
-            "--output-format", "jsonl", "-o", "-",
+            "-",
+            "--no-auto",
+            "--feed",
+            f"fixture={feed}",
+            "--output-format",
+            "jsonl",
+            "-o",
+            "-",
             input="192.0.2.10\n",
         )
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -250,56 +292,82 @@ class CTIEnrichTests(unittest.TestCase):
             {"192.0.2.10", "192.0.2.255"},
         )
         self.assertEqual(
-            list(index.matching_range(ipaddress.ip_address("2001:db8::42"),
-                                      ipaddress.ip_address("2001:db8::42"))),
+            list(
+                index.matching_range(
+                    ipaddress.ip_address("2001:db8::42"), ipaddress.ip_address("2001:db8::42")
+                )
+            ),
             ["2001:db8::42"],
         )
 
-    def test_v2_byte_equivalence_and_warm_index(self):
-        """All adapters must reproduce the frozen v2 CSV and JSONL bytes."""
+    def test_engines_agree_and_warm_index_is_reused(self):
+        """SQLite (cold and warm) and scan must write identical, correct bytes."""
         self.populate_all_sources()
         # More-specific and equal route prefixes; default routes ignored.
-        self.put_snapshot("bgp4", gzip.compress(
-            b"0.0.0.0 0 64490\n192.0.0.0 16 64491\n"
-            b"192.0.2.0 24 64496\n192.0.2.0 24 64497_64498\n"
-            b"198.51.100.0 24 64498\n"
-        ))
-        self.put_snapshot("ip2asn", gzip.compress(
-            b"192.0.2.3\t192.0.2.16\t64496\tZZ\tFixture AS\n"
-            b"192.0.2.10\t192.0.2.11\t64498\tZZ\tOverlap\n"
-            b"2001:db8::1\t2001:db8::fffe\t64497\tZZ\tFixture AS6\n"
-        ))
+        self.put_snapshot(
+            "bgp4",
+            gzip.compress(
+                b"0.0.0.0 0 64490\n192.0.0.0 16 64491\n"
+                b"192.0.2.0 24 64496\n192.0.2.0 24 64497_64498\n"
+                b"198.51.100.0 24 64498\n"
+            ),
+        )
+        self.put_snapshot(
+            "ip2asn",
+            gzip.compress(
+                b"192.0.2.3\t192.0.2.16\t64496\tZZ\tFixture AS\n"
+                b"192.0.2.10\t192.0.2.11\t64498\tZZ\tOverlap\n"
+                b"2001:db8::1\t2001:db8::fffe\t64497\tZZ\tFixture AS6\n"
+            ),
+        )
         self.put_snapshot("ipsum", b"192.0.2.10\t3\n192.0.2.10\t9\n")
         raw = [
-            "2026-01-01", "1", "192.0.2.10:123", "ip:port",
-            "botnet_cc", "unknown", "", "Fixture", "2026-01-02",
-            "75", "False", "https://example.org/", "fixture", "False", "test",
+            "2026-01-01",
+            "1",
+            "192.0.2.10:123",
+            "ip:port",
+            "botnet_cc",
+            "unknown",
+            "",
+            "Fixture",
+            "2026-01-02",
+            "75",
+            "False",
+            "https://example.org/",
+            "fixture",
+            "False",
+            "test",
         ]
         domain_row = raw.copy()
         domain_row[2], domain_row[3] = "example.org", "domain"
         self.put_snapshot("threatfox", zip_csv(csv_bytes([raw, raw, domain_row])))
         for fmt in ("csv", "jsonl"):
-            old, new, warm = [self.root / f"{name}.{fmt}" for name in ("old", "new", "warm")]
-            previous = subprocess.run(
-                [sys.executable, str(REFERENCE), "--offline", "--cache-dir", str(self.cache),
-                 str(self.input), "--stable-output", "--output-format", fmt, "-o", str(old)],
-                cwd=self.root, capture_output=True, text=True, timeout=30,
+            runs = {"scan": ["--engine", "scan"], "cold": ["--rebuild-index"], "warm": []}
+            paths = {name: self.root / f"{name}.{fmt}" for name in runs}
+            for name, options in runs.items():
+                result = self.cli(
+                    self.input, "--stable-output", "--output-format", fmt, "-o", paths[name], *options
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(paths["scan"].read_bytes(), paths["cold"].read_bytes())
+            self.assertEqual(paths["cold"].read_bytes(), paths["warm"].read_bytes())
+            # Feeds with identical bytes share one index, so cold may also show HIT.
+            cold, warm = (
+                {i["status"] for i in self.manifest(f"{n}.manifest.json")["derived_indexes"].values()}
+                for n in ("cold", "warm")
             )
-            self.assertEqual(previous.returncode, 0, previous.stderr)
-            current = self.cli(self.input, "--stable-output", "--output-format", fmt, "-o", new)
-            self.assertEqual(current.returncode, 0, current.stderr)
-            self.assertEqual(old.read_bytes(), new.read_bytes())
-            again = self.cli(self.input, "--stable-output", "--output-format", fmt, "-o", warm)
-            self.assertEqual(again.returncode, 0, again.stderr)
-            self.assertEqual(new.read_bytes(), warm.read_bytes())
-            indexes = self.manifest(warm.with_suffix(".manifest.json").name)["derived_indexes"]
-            self.assertTrue(indexes)
-            self.assertEqual({i["status"] for i in indexes.values()}, {"HIT"})
-            old_sources = self.manifest(old.with_suffix(".manifest.json").name)["sources"]
-            new_sources = self.manifest(new.with_suffix(".manifest.json").name)["sources"]
-            for source in old_sources:
-                for key in ("sha256", "records", "matched"):
-                    self.assertEqual(old_sources[source].get(key), new_sources[source].get(key))
+            self.assertIn("BUILT", cold)
+            self.assertEqual(warm, {"HIT"})
+            scan, warm = (self.manifest(f"{n}.manifest.json")["sources"] for n in ("scan", "warm"))
+            self.assertEqual(scan, warm)
+        # Explicit values: agreement alone would miss a bug shared by both engines.
+        row = self.rows("warm.csv")["192.0.2.10"]
+        self.assertEqual(row["local_bgp_bgp4_prefix"], "192.0.2.0/24")
+        self.assertEqual(row["local_bgp_bgp4_origins"], "64496|64497|64498")
+        self.assertEqual(row["network_ip2asn_asn"], "64496|64498")
+        self.assertEqual(row["feed_ipsum_list_count"], "9")
+        self.assertEqual(row["local_threatfox_record_count"], "2")
+        self.assertEqual(self.manifest("warm.manifest.json")["sources"]["local_threatfox"]["records"], 3)
 
     def test_random_ipv4_ipv6_overlapping_ranges(self):
         """Compare indexed/streaming range attribution against varied boundaries."""
@@ -311,8 +379,8 @@ class CTIEnrichTests(unittest.TestCase):
             for i in range(120):
                 lo = rng.randrange(0, 240)
                 hi = min(255, lo + rng.randrange(0, 50))
-                lines.append(f"{cls(start+lo)}\t{cls(start+hi)}\t{i+1}\tZZ\tTest {i}")
-            targets.extend(str(cls(start+i)) for i in range(256))
+                lines.append(f"{cls(start + lo)}\t{cls(start + hi)}\t{i + 1}\tZZ\tTest {i}")
+            targets.extend(str(cls(start + i)) for i in range(256))
         path.write_text("\n".join(lines) + "\n")
         # Add a second batch and family boundary addresses.
         targets.extend(["0.0.0.0", "255.255.255.255", "::", "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"])
@@ -351,8 +419,12 @@ class CTIEnrichTests(unittest.TestCase):
 
     def test_acquisition_with_mocked_download_and_no_credential(self):
         args = SimpleNamespace(
-            cache_dir=self.cache, source_max_ages={}, max_age_hours=24,
-            offline=False, refresh=False, stale_if_error=False,
+            cache_dir=self.cache,
+            source_max_ages={},
+            max_age_hours=24,
+            offline=False,
+            refresh=False,
+            stale_if_error=False,
         )
 
         def fake_download(url, path, *args, **kwargs):
@@ -371,6 +443,99 @@ class CTIEnrichTests(unittest.TestCase):
             with patch.dict(os.environ, {"ABUSECH_AUTH_KEY": ""}):
                 with self.assertRaisesRegex(ValueError, "ABUSECH_AUTH_KEY"):
                     cti.Cache(args).acquire("threatfox", *cti.AUTO_SOURCES["threatfox"])
+
+    def discover(self, day, responses):
+        """Run CAIDA discovery against a folder -> listing/HTTP code map."""
+        requested = []
+
+        def fake_download(url, path, limit=None):
+            """Serve a canned listing or raise the configured HTTP error."""
+            requested.append(url)
+            reply = next(v for k, v in responses.items() if url.endswith(k))
+            if isinstance(reply, int):
+                raise urllib.error.HTTPError(url, reply, "fixture", {}, None)
+            path.write_text(reply)
+
+        with patch.object(cti, "stream_download", side_effect=fake_download):
+            return cti.discover_bgp(4, day, self.cache), requested
+
+    def test_bgp_discovery_survives_missing_month_folder(self):
+        """On day 1 CAIDA has no folder for the month; use the previous one."""
+        name = "routeviews-rv2-20261231-1200.pfx2as.gz"
+        day = datetime(2027, 1, 1).date()
+        url, requested = self.discover(day, {"/2027/01/": 404, "/2026/12/": name})
+        self.assertTrue(url.endswith("/2026/12/" + name))
+        self.assertEqual(len(requested), 2)
+        with self.assertRaisesRegex(ValueError, "four calendar days"):
+            self.discover(day, {"/2027/01/": 404, "/2026/12/": 404})
+        with self.assertRaises(urllib.error.HTTPError):
+            self.discover(day, {"/2027/01/": 503, "/2026/12/": name})
+
+    def test_ipv4_mapped_addresses_match_ipv4_sources(self):
+        self.put_snapshot("ipsum", b"192.0.2.10\t3\n")
+        feed = self.root / "mapped.txt"
+        feed.write_text("::ffff:198.51.100.0/120\n")
+        self.input.write_text("::ffff:192.0.2.10\n192.0.2.10\n::ffff:c633:6414\n2001:db8::42\n")
+        for engine in ("sqlite", "scan"):
+            result = self.cli(
+                self.input, "--auto-source", "ipsum", "--engine", engine, "--feed", f"mapped={feed}"
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            rows = self.rows()
+            self.assertEqual(set(rows), {"192.0.2.10", "198.51.100.20", "2001:db8::42"})
+            self.assertEqual(rows["192.0.2.10"]["matched_sources"], "feed_ipsum")
+            self.assertEqual(rows["198.51.100.20"]["matched_sources"], "feed_mapped")
+            summary = self.manifest()["summary"]
+            self.assertEqual(summary["ipv4_mapped_rows"], 2)
+            self.assertEqual(summary["duplicate_rows"], 1)
+
+    def test_provider_count_collapses_lists_from_one_publisher(self):
+        self.populate_all_sources()
+        result = self.cli(self.input)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        row = self.rows()["192.0.2.10"]
+        # spamhaus, ipsum, abuse.ch, dshield, blocklist.de, cins, et
+        self.assertEqual(row["matched_source_count"], "11")
+        self.assertEqual(row["matched_provider_count"], "7")
+        self.assertEqual(self.rows()["198.51.100.20"]["matched_provider_count"], "0")
+
+    def test_publisher_date_formats(self):
+        expected = datetime(2026, 12, 17, 2, 0, 4, tzinfo=timezone.utc)
+        cases = [
+            ("plain", "# abuse.ch\n# Last updated: 2026-12-17 02:00:04 UTC\n192.0.2.1\n"),
+            ("threatfox", "# Last updated: 2026-12-17 02:00:04 UTC     #\n"),
+            ("ipsum", "#\n# Last update: Thu, 17 Dec 2026 03:00:04 +0100\n192.0.2.1\t1\n"),
+            ("dshield", "#    updated: 2026-12-17T02:00:04\n"),
+            ("aws_ranges", '{"createDate": "2026-12-17-02-00-04"}'),
+            (
+                "spamhaus",
+                '{"cidr":"192.0.2.0/24"}\n{"type":"metadata","timestamp":%d}\n' % expected.timestamp(),
+            ),
+        ]
+        path = self.root / "feed.txt"
+        for fmt, content in cases:
+            with self.subTest(fmt):
+                path.write_text(content)
+                self.assertEqual(cti.publisher_date(path, fmt), expected)
+        for content in ("192.0.2.1\n# Last updated: 2026-12-17\n", "# Last updated: soon\n"):
+            path.write_text(content)
+            self.assertIsNone(cti.publisher_date(path, "plain"))
+
+    def test_frozen_publisher_is_flagged_despite_recent_download(self):
+        old = b"# Last updated: 2020-03-04 14:28:39 UTC\n192.0.2.10\n"
+        self.put_snapshot("feodo", old)
+        self.put_snapshot("cins_army", b"192.0.2.10\n")
+        selected = ["--auto-source", "feodo", "--auto-source", "cins_army"]
+        result = self.cli(self.input, *selected)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        manifest = self.manifest()
+        self.assertEqual(manifest["sources"]["feed_feodo"]["freshness"], "FRESH")
+        self.assertEqual(manifest["sources"]["feed_feodo"]["publisher_freshness"], "STALE")
+        self.assertEqual(manifest["sources"]["feed_cins_army"]["publisher_freshness"], "UNKNOWN")
+        self.assertEqual(manifest["summary"]["publisher_stale_sources"], ["feed_feodo"])
+        self.assertIn("WARNING", result.stderr)
+        # Flagging is informational: the match itself is still reported.
+        self.assertIn("feed_feodo", self.rows()["192.0.2.10"]["matched_sources"])
 
 
 if __name__ == "__main__":

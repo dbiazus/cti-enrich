@@ -1,4 +1,4 @@
-# CTI Enrich v3.0.0
+# CTI Enrich
 # Runtime and tests require Python >= 3.10.
 # All imports are from the Python standard library.
 # No third-party packages are required.
