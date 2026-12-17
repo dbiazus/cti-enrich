@@ -504,6 +504,7 @@ class CTIEnrichTests(unittest.TestCase):
         cases = [
             ("plain", "# abuse.ch\n# Last updated: 2026-12-17 02:00:04 UTC\n192.0.2.1\n"),
             ("threatfox", "# Last updated: 2026-12-17 02:00:04 UTC     #\n"),
+            ("urlhaus", "####\n# Last updated: 2026-12-17 02:00:04 (UTC)                      #\n"),
             ("ipsum", "#\n# Last update: Thu, 17 Dec 2026 03:00:04 +0100\n192.0.2.1\t1\n"),
             ("dshield", "#    updated: 2026-12-17T02:00:04\n"),
             ("aws_ranges", '{"createDate": "2026-12-17-02-00-04"}'),
@@ -536,6 +537,50 @@ class CTIEnrichTests(unittest.TestCase):
         self.assertIn("WARNING", result.stderr)
         # Flagging is informational: the match itself is still reported.
         self.assertIn("feed_feodo", self.rows()["192.0.2.10"]["matched_sources"])
+
+    def test_caida_date_comes_from_the_snapshot_name(self):
+        path = self.root / "bgp.gz"
+        path.write_bytes(gzip.compress(b"192.0.2.0 24 64496\n"))
+        record = {
+            "format": "bgp",
+            "fetched_utc": "2026-12-17T12:00:00+00:00",
+            "snapshot_filename": "routeviews-rv2-20261216-1200.pfx2as.gz",
+        }
+        fresh = cti.publisher_freshness(path, record, 168)
+        self.assertEqual(fresh["publisher_updated_utc"], "2026-12-16T12:00:00+00:00")
+        self.assertEqual(fresh["publisher_freshness"], "FRESH")
+        record["snapshot_filename"] = "routeviews-rv2-20250115-1200.pfx2as.gz"
+        self.assertEqual(cti.publisher_freshness(path, record, 168)["publisher_freshness"], "STALE")
+        pinned = cti.publisher_freshness(path, record, 168, pinned=True)
+        self.assertEqual(pinned["publisher_freshness"], "PINNED_DATE")
+        for name in (None, "other.gz", "routeviews-rv2-20269999-1200.pfx2as.gz"):
+            self.assertIsNone(cti.snapshot_date(name))
+
+    def test_other_family_is_not_applicable(self):
+        self.populate_all_sources()
+        for available in (True, False):
+            if not available:
+                for name in ("bgp4", "bgp6", "spamhaus4", "spamhaus6"):
+                    (self.cache / f"{name}.json").unlink()
+            result = self.cli(self.input)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            v4, v6 = self.rows()["192.0.2.10"], self.rows()["2001:db8::42"]
+            for label in ("feed_spamhaus", "local_bgp_bgp"):
+                hit = "UNAVAILABLE" if not available else "MATCH" if "feed" in label else "OBSERVED"
+                self.assertEqual(v4[f"{label}4_status"], hit)
+                self.assertEqual(v6[f"{label}6_status"], hit)
+                self.assertEqual(v4[f"{label}6_status"], "NOT_APPLICABLE")
+                self.assertEqual(v6[f"{label}4_status"], "NOT_APPLICABLE")
+
+    def test_digests_are_in_the_manifest_not_in_rows(self):
+        self.populate_all_sources()
+        result = self.cli(self.input)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        row = self.rows()["192.0.2.10"]
+        self.assertEqual([column for column in row if "sha256" in column], [])
+        self.assertEqual(len(row), 77)
+        for source in self.manifest()["sources"].values():
+            self.assertRegex(source["sha256"], r"^[0-9a-f]{64}$")
 
 
 if __name__ == "__main__":
