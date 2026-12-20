@@ -112,6 +112,15 @@ class CTIEnrichTests(unittest.TestCase):
                 }
             ).encode("utf-8"),
         )
+        self.put_snapshot("cloudflare4", b"203.0.113.0/24\n")
+        self.put_snapshot("cloudflare6", b"2001:db8:ffff::/48")
+        self.put_snapshot("googlebot", self.google("198.51.100.64/27"))
+        self.put_snapshot("tor_exit", b"203.0.113.99\n")
+        self.put_snapshot("aof_exposure", self.aof("203.0.113.98"))
+        for tool in ("artex", "cairn", "cyberstrikeai"):
+            self.put_snapshot(f"aof_shodan_{tool}", self.shodan("203.0.113.97"))
+        self.put_snapshot("aof_history", self.history("203.0.113.96"))
+        self.put_snapshot("aof_reported", self.reported("203.0.113.95"))
         self.put_snapshot(
             "threatfox",
             zip_csv(
@@ -159,6 +168,63 @@ class CTIEnrichTests(unittest.TestCase):
         self.put_snapshot("bgp4", gzip.compress(b"192.0.2.0 24 64496\n198.51.100.0 24 64498\n"))
         self.put_snapshot("bgp6", gzip.compress(b"2001:db8:: 32 64497\n"))
 
+    @staticmethod
+    def google(*prefixes):
+        """Return a crawler range file in Google's published layout."""
+        entries = [{"ipv6Prefix" if ":" in x else "ipv4Prefix": x} for x in prefixes]
+        return json.dumps({"creationTime": "2026-12-18T15:55:35.000000", "prefixes": entries}).encode()
+
+    @staticmethod
+    def aof(ip, network="hosting"):
+        """Return one exposed-console row in the tracker's CSV layout."""
+        return (
+            "ip,tools,levels,network,domains,asn,org,country,first_seen,last_seen,c2,clusters\n"
+            f"{ip},artex,confirmed,{network},,AS64496,Fixture,ZZ,2026-12-01,2026-12-19,,\n"
+        ).encode()
+
+    @staticmethod
+    def shodan(ip, last_seen="2026-12-15"):
+        """Return two services of one host, as the Shodan-based tracker lists them."""
+        rows = "".join(f"{ip},{port},2026-11-17,{last_seen},x\n" for port in (80, 8787))
+        return ("ip,port,first_seen,last_seen,title\n" + rows).encode()
+
+    @staticmethod
+    def history(*indicators):
+        """Return a mixed indicator list; only addresses matter."""
+        rows = "".join(
+            f"host,{x},2026-11-13,u,s,medium,n,2026-12-01\n" for x in ("evil.example", *indicators)
+        )
+        head = "type,indicator,first_reported,source_url,source_name,confidence,notes,added\n"
+        return (head + rows).encode()
+
+    @staticmethod
+    def reported(value, confidence="medium", review_by="2099-01-01"):
+        """Return curated attack indicators with one address row."""
+        return (
+            "type,value,confidence,context,actor,source,source_url,reported,review_by,framework\n"
+            "user_agent,artex/1.0,high,c,a,s,u,2026-11-09,,artex\n"
+            f"ipv4,{value},{confidence},c,a,FBI PSA,u,2026-12-05,{review_by},artex cairn\n"
+        ).encode()
+
+    def decide(self, ips, *options, guards=True, **snapshots):
+        """Run selected sources over a list and return (suggestion, reasons, direction) by IP."""
+        if guards:
+            for name, raw in (
+                ("aws_ranges", b'{"prefixes": [], "ipv6_prefixes": [{"ipv6_prefix": "2001:db8:1::/48"}]}'),
+                ("cloudflare4", b"203.0.113.0/24\n"),
+                ("cloudflare6", b"2001:db8:ffff::/48\n"),
+                ("googlebot", self.google("66.249.64.0/27")),
+            ):
+                snapshots.setdefault(name, raw)
+        for name, raw in snapshots.items():
+            self.put_snapshot(name, raw)
+        self.input.write_text("\n".join(ips) + "\n")
+        selected = [x for name in snapshots for x in ("--auto-source", name)]
+        result = self.cli(self.input, *selected, *options)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        keys = ("block_suggestion", "block_reasons", "block_direction")
+        return {ip: tuple(row[k] for k in keys) for ip, row in self.rows().items()}
+
     def cli(self, *args, **kwargs):
         """Invoke the command offline with an isolated cache directory."""
         env = dict(os.environ)
@@ -204,8 +270,8 @@ class CTIEnrichTests(unittest.TestCase):
         manifest = self.manifest()
         self.assertEqual(manifest["summary"]["duplicate_rows"], 1)
         self.assertEqual(manifest["summary"]["unavailable_sources"], 0)
-        self.assertEqual(manifest["summary"]["available_threat_sources"], 12)
-        self.assertEqual(len(manifest["sources"]) - 1, 16)
+        self.assertEqual(manifest["summary"]["available_threat_sources"], 13)
+        self.assertEqual(len(manifest["sources"]) - 1, 26)
         self.assertEqual(
             manifest["summary"]["output_sha256"],
             cti.sha(self.root / "ips.enriched.csv"),
@@ -534,7 +600,7 @@ class CTIEnrichTests(unittest.TestCase):
         self.assertEqual(manifest["sources"]["feed_feodo"]["publisher_freshness"], "STALE")
         self.assertEqual(manifest["sources"]["feed_cins_army"]["publisher_freshness"], "UNKNOWN")
         self.assertEqual(manifest["summary"]["publisher_stale_sources"], ["feed_feodo"])
-        self.assertIn("WARNING", result.stderr)
+        self.assertIn("WARNING: feodo has not been updated by its publisher since 2020-03-04", result.stderr)
         # Flagging is informational: the match itself is still reported.
         self.assertIn("feed_feodo", self.rows()["192.0.2.10"]["matched_sources"])
 
@@ -578,9 +644,281 @@ class CTIEnrichTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         row = self.rows()["192.0.2.10"]
         self.assertEqual([column for column in row if "sha256" in column], [])
-        self.assertEqual(len(row), 77)
+        self.assertEqual(len(row), 116)
         for source in self.manifest()["sources"].values():
             self.assertRegex(source["sha256"], r"^[0-9a-f]{64}$")
+
+    def test_block_rules_need_strong_fresh_evidence(self):
+        got = self.decide(
+            ["8.8.4.1", "8.8.4.2", "8.8.4.3", "8.8.4.4", "8.8.4.5", "8.8.4.6"],
+            ipsum=b"8.8.4.1\t3\n8.8.4.2\t2\n",
+            blocklist_de=b"8.8.4.3\n8.8.4.4\n",
+            blocklist_de_ssh=b"8.8.4.3\n",
+            cins_army=b"8.8.4.4\n",
+            spamhaus4=b'{"cidr":"8.8.4.5/32","sblid":"SBL1","rir":"x"}\n',
+        )
+        self.assertEqual(got["8.8.4.1"], ("BLOCK_CANDIDATE", "IPSUM_LISTS:3", "INBOUND"))
+        self.assertEqual(got["8.8.4.2"], ("REVIEW", "IPSUM_LISTS:2", "INBOUND"))
+        # Two lists from one publisher are one opinion.
+        self.assertEqual(got["8.8.4.3"], ("REVIEW", "PROVIDERS:1", "INBOUND"))
+        self.assertEqual(got["8.8.4.4"], ("BLOCK_CANDIDATE", "PROVIDERS:2", "INBOUND"))
+        self.assertEqual(got["8.8.4.5"], ("BLOCK_CANDIDATE", "SPAMHAUS_DROP|PROVIDERS:1", "INBOUND|OUTBOUND"))
+        self.assertEqual(got["8.8.4.6"], ("NO_EVIDENCE", "", ""))
+
+    def test_shared_and_protected_addresses_are_never_candidates(self):
+        own = self.root / "own.txt"
+        own.write_text("8.8.4.0/24\n")
+        bad = ["10.0.0.1", "8.8.4.1", "66.249.64.5", "104.16.0.1", "52.84.0.1", "9.9.9.9"]
+        got = self.decide(
+            bad,
+            "--never-block",
+            f"own={own}",
+            ipsum="".join(f"{ip}\t9\n" for ip in bad).encode(),
+            cloudflare4=b"104.16.0.0/13\n",
+            aws_ranges=b'{"prefixes": [{"ip_prefix": "52.84.0.0/15", "service": "CLOUDFRONT"}], "ipv6_prefixes": []}',
+            aof_exposure=self.aof("9.9.9.9", "cdn"),
+        )
+        self.assertEqual({v[0] for v in got.values()}, {"DO_NOT_BLOCK"})
+        for ip, reason in zip(
+            bad, ["NON_GLOBAL_ADDRESS", "NEVER_BLOCK_LIST:own", "SEARCH_CRAWLER"] + ["SHARED_CDN"] * 3
+        ):
+            self.assertTrue(got[ip][1].startswith(reason), got[ip])
+            self.assertIn("IPSUM_LISTS:9", got[ip][1])
+
+    def test_context_alone_only_asks_for_review(self):
+        got = self.decide(
+            ["8.8.4.1", "8.8.4.2"],
+            ipsum=b"9.9.9.9\t1\n",
+            aof_exposure=self.aof("8.8.4.1"),
+            tor_exit=b"8.8.4.2\n",
+        )
+        self.assertEqual(got["8.8.4.1"], ("REVIEW", "AOF_CONSOLE", ""))
+        self.assertEqual(got["8.8.4.2"], ("REVIEW", "TOR_EXIT", ""))
+        self.assertEqual(self.rows()["8.8.4.1"]["public_evidence_status"], "NO_MATCH_IN_ASSESSED_SOURCES")
+        self.assertEqual(self.rows()["8.8.4.1"]["network_aof_exposure_tools"], "artex")
+
+    def test_aof_sources_combine_into_one_class(self):
+        ips = [f"8.8.4.{i}" for i in range(1, 8)]
+        got = self.decide(
+            ips,
+            ipsum=b"9.9.9.9\t1\n",
+            cins_army=b"8.8.4.6\n",
+            aof_exposure=self.aof("8.8.4.1"),
+            aof_shodan_cairn=self.shodan("8.8.4.1", "2026-12-20"),
+            aof_shodan_artex=self.shodan("8.8.4.2"),
+            aof_history=self.history("8.8.4.2", "8.8.4.3:8787"),
+            aof_reported=self.reported("8.8.4.4/30"),
+        )
+        rows = self.rows()
+        seen = {ip: (rows[ip]["aof_class"], rows[ip]["aof_tools"], rows[ip]["aof_last_seen"]) for ip in ips}
+        self.assertEqual(seen["8.8.4.1"], ("CONSOLE_SEEN", "artex|cairn", "2026-12-20"))
+        self.assertEqual(seen["8.8.4.2"], ("CONSOLE_SEEN", "artex", "2026-12-15"))
+        self.assertEqual(seen["8.8.4.3"], ("CONSOLE_PAST", "artex", "2026-11-13"))
+        self.assertEqual(seen["8.8.4.4"], ("REPORTED_IN_ATTACK", "artex|cairn", "2026-12-05"))
+        self.assertEqual(got["8.8.4.2"], ("REVIEW", "AOF_CONSOLE", ""))
+        self.assertEqual(got["8.8.4.3"], ("REVIEW", "AOF_CONSOLE_PAST", ""))
+        # A report is one publisher: enough only together with another one.
+        self.assertEqual(got["8.8.4.4"], ("REVIEW", "PROVIDERS:1|AOF_REPORTED", "INBOUND|OUTBOUND"))
+        self.assertEqual(got["8.8.4.6"], ("BLOCK_CANDIDATE", "PROVIDERS:2|AOF_REPORTED", "INBOUND"))
+        self.assertEqual(
+            self.manifest()["summary"]["aof_class"],
+            {"CONSOLE_SEEN": 2, "CONSOLE_PAST": 1, "REPORTED_IN_ATTACK": 4},
+        )
+
+    def test_weak_or_expired_aof_reports_are_not_evidence(self):
+        guard = {"cins_army": b"8.8.4.1\n"}
+        got = self.decide(["8.8.4.1"], aof_reported=self.reported("8.8.4.1", review_by="2026-01-01"), **guard)
+        self.assertEqual(got["8.8.4.1"], ("REVIEW", "PROVIDERS:1|STALE_EVIDENCE|AOF_REPORTED", "INBOUND"))
+        mixed = self.reported("9.9.9.9") + b"ipv4,8.8.4.1,low,console,a,s,u,2026-12-05,2099-01-01,artex\n"
+        got = self.decide(["8.8.4.1"], aof_reported=mixed, **guard)
+        self.assertEqual(got["8.8.4.1"], ("REVIEW", "PROVIDERS:1", "INBOUND"))
+
+    def test_missing_guard_blocks_the_candidate_unless_allowed(self):
+        got = self.decide(["8.8.4.1"], guards=False, ipsum=b"8.8.4.1\t9\n")
+        self.assertEqual(got["8.8.4.1"][0], "REVIEW")
+        self.assertIn("GUARD_NOT_CHECKED:cloudflare4", got["8.8.4.1"][1])
+        got = self.decide(["8.8.4.1"], "--allow-unchecked-guards", guards=False, ipsum=b"8.8.4.1\t9\n")
+        self.assertEqual(got["8.8.4.1"][0], "BLOCK_CANDIDATE")
+
+    def test_old_evidence_does_not_support_blocking(self):
+        old = b"# Last updated: 2020-03-04 14:28:39 UTC\n8.8.4.1\n"
+        got = self.decide(["8.8.4.1"], feodo=old, cins_army=b"8.8.4.1\n")
+        self.assertEqual(got["8.8.4.1"], ("REVIEW", "PROVIDERS:1|STALE_EVIDENCE", "INBOUND"))
+
+    @staticmethod
+    def threatfox(ip, days=2, confidence="75"):
+        """Return a one-record ThreatFox export seen some days ago."""
+        seen = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
+        row = [
+            seen,
+            "1",
+            f"{ip}:443",
+            "ip:port",
+            "botnet_cc",
+            "x",
+            "",
+            "X",
+            "",
+            confidence,
+            "0",
+            "",
+            "",
+            "0",
+            "t",
+        ]
+        return zip_csv(csv_bytes([row]))
+
+    def test_malware_servers_are_outbound_candidates_on_their_own(self):
+        for days, confidence, expected in (
+            (2, "75", ("BLOCK_CANDIDATE", "MALWARE_SERVER:threatfox", "OUTBOUND")),
+            (2, "50", ("REVIEW", "MALWARE_SERVER_WEAK:threatfox", "OUTBOUND")),
+            (400, "100", ("REVIEW", "STALE_EVIDENCE", "")),
+        ):
+            got = self.decide(["8.8.4.2"], threatfox=self.threatfox("8.8.4.2", days, confidence))
+            self.assertEqual(got["8.8.4.2"], expected)
+        for status, expected in (("online", "BLOCK_CANDIDATE"), ("offline", "REVIEW")):
+            seen = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+            row = ["1", seen, "http://8.8.4.3/x", status, seen, "malware_download", "", "https://x/", "t"]
+            got = self.decide(["8.8.4.3"], urlhaus=csv_bytes([row]), threatfox=self.threatfox("9.9.9.9"))
+            self.assertEqual((got["8.8.4.3"][0], got["8.8.4.3"][2]), (expected, "OUTBOUND"))
+        got = self.decide(["8.8.4.4"], feodo=b"8.8.4.4\n", threatfox=self.threatfox("9.9.9.9"))
+        self.assertEqual(got["8.8.4.4"], ("BLOCK_CANDIDATE", "MALWARE_SERVER:feodo", "OUTBOUND"))
+
+    def test_directions_do_not_add_up(self):
+        """One attack report plus one malware-server report is not two opinions."""
+        feeds = {"cins_army": b"8.8.4.2\n", "threatfox": self.threatfox("8.8.4.2", confidence="50")}
+        got = self.decide(["8.8.4.2"], **feeds)["8.8.4.2"]
+        self.assertEqual(got, ("REVIEW", "PROVIDERS:1|MALWARE_SERVER_WEAK:threatfox", "INBOUND|OUTBOUND"))
+        out = self.root / "b.txt"
+        feeds["threatfox"] = self.threatfox("8.8.4.2")
+        got = self.decide(["8.8.4.2"], "--blocklist", out, **feeds)["8.8.4.2"]
+        self.assertEqual((got[0], got[2]), ("BLOCK_CANDIDATE", "OUTBOUND"))
+        self.assertNotIn("8.8.4.2", out.read_text())
+
+    def test_special_addresses_are_protected(self):
+        special = [
+            "224.0.0.1",
+            "240.0.0.1",
+            "100.64.0.1",
+            "169.254.169.254",
+            "64:ff9b::a00:1",
+            "ff02::1",
+            "::1",
+        ]
+        got = self.decide(special, ipsum="".join(f"{ip}\t9\n" for ip in special).encode())
+        self.assertEqual({v[0] for v in got.values()}, {"DO_NOT_BLOCK"})
+
+    def test_old_cache_is_explained_and_closed_pipe_is_quiet(self):
+        self.put_snapshot("ipsum", b"8.8.4.1\t9\n", age_hours=72)
+        base = ("--auto-source", "ipsum", "--allow-unchecked-guards")
+        result = self.cli("8.8.4.1", *base)
+        self.assertRegex(result.stdout, r"block_reasons +STALE_EVIDENCE")
+        self.assertIn("1 sources come from an old cache", result.stderr)
+        self.input.write_text("".join(f"8.8.{a}.{b}\n" for a in range(40) for b in range(250)))
+        command = [sys.executable, str(SCRIPT), str(self.input), "--cache-dir", str(self.cache), "--offline"]
+        process = subprocess.Popen(
+            [*command, *base, "--output-format", "table"], stdout=subprocess.PIPE, stderr=subprocess.PIPE
+        )
+        process.stdout.readline()
+        process.stdout.close()
+        errors = process.stderr.read().decode()
+        process.stderr.close()
+        self.assertEqual(process.wait(), 0, errors)
+        self.assertNotIn("Broken pipe", errors)
+
+    def test_blocklist_files_by_direction_and_format(self):
+        ips = ["8.8.4.1", "8.8.4.2", "8.8.4.3", "2606:4700:1::1"]
+        feeds = {
+            "ipsum": b"8.8.4.1\t5\n8.8.4.3\t1\n",
+            "spamhaus6": b'{"cidr":"2606:4700:1::/48","sblid":"S","rir":"x"}\n',
+        }
+        c2 = self.root / "c2.txt"
+        c2.write_text("8.8.4.2\n")
+        out = self.root / "block.txt"
+        self.decide(ips, "--blocklist", out, **feeds)
+        lines = out.read_text().splitlines()
+        self.assertEqual([x for x in lines if not x.startswith("#")], ["8.8.4.1", "2606:4700:1::1"])
+        self.assertIn("expires_utc", "\n".join(lines))
+        self.assertEqual(self.manifest()["blocklist"]["sha256"], cti.sha(out))
+        self.decide(ips, "--blocklist", out, "--blocklist-direction", "outbound", **feeds)
+        self.assertEqual([x for x in out.read_text().splitlines() if x[0] != "#"], ["2606:4700:1::1"])
+        self.decide(ips, "--blocklist", out, "--blocklist-format", "aws-waf", **feeds)
+        data = json.loads(out.read_text())
+        self.assertEqual(data["IPV4"], {"IPAddressVersion": "IPV4", "Addresses": ["8.8.4.1/32"]})
+        self.assertEqual(data["IPV6"]["Addresses"], ["2606:4700:1::1/128"])
+        for bad in (["--blocklist", self.input], ["--blocklist", "-"]):
+            self.assertNotEqual(self.cli(self.input, "--auto-source", "ipsum", *bad).returncode, 0)
+
+    def test_addresses_on_the_command_line_print_readable_results(self):
+        self.put_snapshot("ipsum", b"8.8.4.1\t9\n")
+        self.put_snapshot("ip2asn", gzip.compress(b"8.8.4.0\t8.8.4.255\t64496\tZZ\tEvil\x1b[31m AS\n"))
+        sources = ("--auto-source", "ipsum", "--auto-source", "ip2asn", "--allow-unchecked-guards")
+        one = self.cli("8.8.4.1", *sources)
+        self.assertEqual(one.returncode, 0, one.stderr)
+        self.assertRegex(one.stdout, r"block_suggestion +BLOCK_CANDIDATE")
+        self.assertRegex(one.stdout, r"feed_ipsum_list_count +9")
+        self.assertNotIn("is_private", one.stdout)
+        # Feed text must not be able to drive the terminal.
+        self.assertNotIn("\x1b", one.stdout)
+        many = self.cli("8.8.4.1", "8.8.4.2", *sources)
+        lines = many.stdout.splitlines()
+        self.assertEqual(len(lines), 3)
+        self.assertEqual(lines[0].split(), ["IP", "SUGGESTION", "REASONS", "CC", "ASN", "NETWORK"])
+        self.assertIn("2 IPs: 1 BLOCK_CANDIDATE, 1 NO_EVIDENCE", many.stderr)
+        self.assertEqual(sorted(x.name for x in self.root.iterdir()), ["cache", "ips.txt"])
+        mixed = self.cli("8.8.4.1", "ips.txt", *sources)
+        self.assertIn("not an address: ips.txt", mixed.stderr)
+
+    def test_only_and_columns_filter_output_but_not_the_decision(self):
+        self.put_snapshot("ipsum", b"8.8.4.1\t9\n8.8.4.2\t1\n")
+        self.input.write_text("8.8.4.1\n8.8.4.2\n8.8.4.3\n")
+        base = (self.input, "--auto-source", "ipsum", "--allow-unchecked-guards")
+        result = self.cli(
+            *base, "--only", "REVIEW", "--columns", "block_s*,feed_ipsum_*", "--blocklist", "b.txt"
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "")
+        rows = self.rows()
+        self.assertEqual(list(rows), ["8.8.4.2"])
+        self.assertEqual(
+            list(rows["8.8.4.2"]),
+            [
+                "ip",
+                "block_suggestion",
+                "feed_ipsum_list_count",
+                "feed_ipsum_matched_prefixes",
+                "feed_ipsum_status",
+            ],
+        )
+        self.assertIn("8.8.4.1", (self.root / "b.txt").read_text())
+        self.assertEqual(self.manifest()["summary"]["unique_ips"], 3)
+        self.assertEqual(self.manifest()["summary"]["output_rows"], 1)
+        # Filtering a list down to one row must not change the table layout.
+        table = self.cli(*base, "--only", "REVIEW", "--output-format", "table").stdout.splitlines()
+        self.assertEqual([x.split()[0] for x in table], ["IP", "8.8.4.2"])
+        # No row left: still a valid file with its header.
+        self.assertEqual(self.cli(*base, "--only", "DO_NOT_BLOCK").returncode, 0)
+        self.assertEqual(self.rows(), {})
+        wrong = self.cli(*base, "--columns", "nope")
+        self.assertIn("no column matches 'nope'", wrong.stderr)
+
+    def test_replay_repeats_the_decision_and_refuses_a_blocklist(self):
+        self.decide(
+            ["8.8.4.1"],
+            "--stable-output",
+            "-o",
+            self.input.with_suffix(".enriched.csv"),
+            ipsum=b"8.8.4.1\t9\n",
+        )
+        first = (self.root / "ips.enriched.csv").read_bytes()
+        replay = ["--replay-manifest", "ips.enriched.manifest.json"]
+        # A month later the original evidence must not turn stale in the replay.
+        result = self.cli(self.input, *replay, "--stable-output", "--max-age-hours", "0", "-o", "again.csv")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(first, (self.root / "again.csv").read_bytes())
+        self.assertNotEqual(
+            self.cli(self.input, *replay, "--blocklist", "b.txt", "-o", "c.csv").returncode, 0
+        )
 
 
 if __name__ == "__main__":
