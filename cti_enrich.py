@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
 # Copyright 2026 Daniel Biazus
 # SPDX-License-Identifier: Apache-2.0
-"""Generic defensive IP intelligence enrichment. Python 3.10+, standard library only.
-Only required input: a list of IPv4/IPv6 addresses (TXT or CSV).
-Downloads publisher bulk snapshots by default, never sends target IPs to third parties.
-Persistent SQLite snapshot indexes are the default; --engine scan retains streaming mode.
-Optional ABUSECH_AUTH_KEY enables authenticated feeds; missing sources stay explicit.
-Review each publisher's terms before professional use or redistribution.
+"""Turn a list of IPs into explained datapoints for deciding what to block.
+
+  cti_enrich.py 192.0.2.10                       look up addresses on the terminal
+  cti_enrich.py ips.txt                          enrich a TXT/CSV list into a CSV file
+  cti_enrich.py ips.txt --blocklist block.txt    also write the block candidates
+
+Publisher datasets are downloaded in bulk and matched locally. Your addresses are
+never sent to anyone. Set ABUSECH_AUTH_KEY to include ThreatFox and URLhaus.
 """
 
 import argparse
 import csv
+import fnmatch
 import gzip
 import hashlib
 import io
@@ -37,7 +40,16 @@ from email.utils import parsedate_to_datetime
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 
-VERSION = '4.0.0'
+VERSION = '4.1.0'
+VERBOSE = False
+
+
+def log(message):
+    """Write a progress line to stderr, only with --verbose."""
+    if VERBOSE:
+        print(message, file=sys.stderr, flush=True)
+
+
 IP_KEYS = ('ip', 'ip_address', 'address')
 
 
@@ -126,6 +138,14 @@ def unmap_network(net):
     if net.version == 6 and net.prefixlen > 96 and net.network_address.ipv4_mapped:
         return iplib.ip_network((net.network_address.ipv4_mapped, net.prefixlen - 96))
     return net
+
+
+def is_address(value):
+    """Tell whether a command-line argument is an IP address rather than a file."""
+    try:
+        return bool(address(value))
+    except ValueError:
+        return False
 
 
 def key(fields, choices):
@@ -496,10 +516,53 @@ AUTO_SOURCES = {
     'et_compromised': ('https://rules.emergingthreats.net/blockrules/compromised-ips.txt', 'txt', 'plain'),
     'ip2asn': ('https://api.iptoasn.com/data/ip2asn-combined.tsv.gz', 'gz', 'ip2asn'),
     'aws_ranges': ('https://ip-ranges.amazonaws.com/ip-ranges.json', 'json', 'aws_ranges'),
+    'cloudflare4': ('https://www.cloudflare.com/ips-v4', 'txt', 'cidr_context'),
+    'cloudflare6': ('https://www.cloudflare.com/ips-v6', 'txt', 'cidr_context'),
+    'googlebot': (
+        'https://developers.google.com/crawling/ipranges/common-crawlers.json',
+        'json',
+        'google_ranges',
+    ),
+    'tor_exit': ('https://check.torproject.org/torbulkexitlist', 'txt', 'cidr_context'),
+    'aof_exposure': ('https://www.offensive.agency/api/hosts.csv', 'csv', 'aof_exposure'),
+    **{
+        f'aof_shodan_{tool}': (
+            f'https://raw.githubusercontent.com/brunomarx/artex-and-friends/main/data/{tool}.csv',
+            'csv',
+            'aof_shodan',
+        )
+        for tool in ('artex', 'cairn', 'cyberstrikeai')
+    },
+    'aof_history': (
+        'https://raw.githubusercontent.com/CipherCortex/artex-iocs/main/iocs.csv',
+        'csv',
+        'aof_history',
+    ),
+    'aof_reported': (
+        'https://raw.githubusercontent.com/ThreatDefence/agentic-attack-detections/main/iocs/indicators.csv',
+        'csv',
+        'aof_reported',
+    ),
     'threatfox': ('https://threatfox-api.abuse.ch/v2/files/exports/{key}/full.csv.zip', 'zip', 'threatfox'),
     'urlhaus': ('https://urlhaus-api.abuse.ch/v2/files/exports/{key}/recent.csv', 'csv', 'urlhaus'),
 }
-# Network sources are context, not threat indicators.
+# Output fields of each context parser. Context never counts as threat evidence.
+CONTEXT_FIELDS = {
+    'ip2asn': ('range_start', 'range_end', 'asn', 'country_code', 'as_description'),
+    'aws_ranges': ('prefix', 'region', 'service', 'network_border_group'),
+    'cidr_context': ('prefix',),
+    'google_ranges': ('prefix',),
+    'aof_exposure': ('tools', 'levels', 'network', 'first_seen', 'last_seen'),
+    'aof_shodan': ('first_seen', 'last_seen'),
+    'aof_history': ('confidence', 'first_reported'),
+}
+# Extra output fields of threat feeds that carry more than an address.
+FEED_FIELDS = {
+    'ipsum': ('list_count',),
+    'spamhaus': ('sbl_id', 'rir'),
+    'aof_reported': ('framework', 'confidence', 'source', 'reported', 'review_by'),
+}
+CONTEXT_NAMES = tuple(name for name, (_, _, fmt) in AUTO_SOURCES.items() if fmt in CONTEXT_FIELDS)
 AUTO_NAMES = tuple(AUTO_SOURCES) + ('bgp4', 'bgp6')
 
 # Lists from one publisher overlap, so they count once in matched_provider_count.
@@ -516,7 +579,44 @@ PROVIDERS = {
 
 
 # Sources that publish a single address family.
-SOURCE_FAMILY = {'feed_spamhaus4': 4, 'feed_spamhaus6': 6, 'local_bgp_bgp4': 4, 'local_bgp_bgp6': 6}
+SOURCE_FAMILY = {
+    'feed_spamhaus4': 4,
+    'feed_spamhaus6': 6,
+    'local_bgp_bgp4': 4,
+    'local_bgp_bgp6': 6,
+    'network_cloudflare4': 4,
+    'network_cloudflare6': 6,
+}
+
+# How an address relates to agentic offensive frameworks, strongest first.
+AOF_CLASSES = {
+    'REPORTED_IN_ATTACK': 'AOF_REPORTED',
+    'CONSOLE_SEEN': 'AOF_CONSOLE',
+    'CONSOLE_PAST': 'AOF_CONSOLE_PAST',
+}
+
+# Which traffic a listing argues for blocking. Feodo, ThreatFox and URLhaus list
+# malware servers that infected hosts connect to, not addresses seen attacking.
+INBOUND, OUTBOUND = 'INBOUND', 'OUTBOUND'
+DIRECTIONS = {
+    'feed_ipsum': (INBOUND,),
+    'feed_dshield': (INBOUND,),
+    'feed_blocklist_de': (INBOUND,),
+    'feed_blocklist_de_apache': (INBOUND,),
+    'feed_blocklist_de_ssh': (INBOUND,),
+    'feed_cins_army': (INBOUND,),
+    'feed_et_compromised': (INBOUND,),
+    'feed_feodo': (OUTBOUND,),
+    'local_threatfox': (OUTBOUND,),
+    'local_urlhaus': (OUTBOUND,),
+}
+# Spamhaus DROP, AOF attack reports and user-supplied lists apply both ways.
+BOTH_DIRECTIONS = (INBOUND, OUTBOUND)
+# Sources that reveal shared infrastructure where a block would hit third parties.
+GUARDS = {4: ('aws_ranges', 'cloudflare4', 'googlebot'), 6: ('aws_ranges', 'cloudflare6', 'googlebot')}
+# ThreatFox confidence (0-100) from which one record supports an egress block.
+THREATFOX_CONFIRMED = 75
+AWS_SHARED_SERVICES = {'CLOUDFRONT', 'CLOUDFRONT_ORIGIN_FACING', 'GLOBALACCELERATOR'}
 
 
 def provider_count(labels):
@@ -635,6 +735,24 @@ def discover_bgp(version, day, cache_dir):
     raise ValueError('No BGP snapshot found within four calendar days')
 
 
+def indicator_ip(value):
+    """Return the canonical IP in an indicator such as "192.0.2.1" or "192.0.2.1:443", else None."""
+    for candidate in (value, value.rpartition(':')[0].strip('[]')):
+        try:
+            return address(candidate)
+        except ValueError:
+            continue
+    return None
+
+
+def csv_rows(f, required):
+    """Iterate a publisher CSV after checking that the columns we rely on exist."""
+    reader = csv.DictReader(f)
+    if not set(required) <= set(reader.fieldnames or ()):
+        raise ValueError('Unexpected CSV header')
+    return reader
+
+
 def parse_feed_records(path, fmt='plain'):
     """Yield normalized indicator networks and source-specific metadata.
 
@@ -648,6 +766,18 @@ def parse_feed_records(path, fmt='plain'):
     Raises:
         ValueError: Malformed feed record or unsupported network value.
     """
+    if fmt == 'aof_reported':
+        fields = FEED_FIELDS[fmt]
+        with text(path) as f:
+            for row in csv_rows(f, ('type', 'value', *fields)):
+                # Low confidence there means an exposed console, which is context.
+                if row['type'] in ('ipv4', 'ipv6') and row['confidence'] in ('medium', 'high'):
+                    net = unmap_network(iplib.ip_network(row['value'].strip(), strict=False))
+                    yield (
+                        net,
+                        {**{k: row[k] for k in fields}, 'framework': row['framework'].replace(' ', '|')},
+                    )
+        return
     with text(path) as f:
         for line in f:
             v = line.strip()
@@ -708,7 +838,7 @@ def validate_download(path, fmt):
         return abuse_matches(path, set(), fmt)[1]
     if fmt == 'bgp':
         return bgp_matches(path, empty)[1]
-    if fmt in ('ip2asn', 'aws_ranges'):
+    if fmt in CONTEXT_FIELDS:
         return context_matches(path, empty, fmt)[1]
     count = sum(1 for _ in parse_feed_records(path, fmt))
     # A header-only feed may be valid, but cannot be distinguished reliably
@@ -779,12 +909,16 @@ def publisher_date(path, fmt):
                 return datetime.strptime(json.load(f)['createDate'], '%Y-%m-%d-%H-%M-%S').replace(
                     tzinfo=timezone.utc
                 )
+            if fmt == 'google_ranges':
+                return stamp(json.load(f)['creationTime'])
+            if fmt in ('aof_exposure', 'aof_shodan'):
+                return stamp(max(row['last_seen'] for row in csv.DictReader(f)))
             if fmt == 'spamhaus':
                 for line in f:
                     if '"timestamp"' in line:
                         return datetime.fromtimestamp(json.loads(line)['timestamp'], timezone.utc)
                 return None
-            if fmt not in ('plain', 'ipsum', 'dshield', 'threatfox', 'urlhaus'):
+            if fmt not in ('plain', 'cidr_context', 'ipsum', 'dshield', 'threatfox', 'urlhaus'):
                 return None
             for line in f:
                 if line.strip() and not line.startswith('#'):
@@ -835,14 +969,32 @@ def publisher_freshness(path, record, max_hours, pinned=False):
 
 
 def parse_context_records(path, fmt):
-    """Yield (start, end, attributes) for IPtoASN or AWS prefix records.
+    """Yield (start, end, attributes) for any parser named in CONTEXT_FIELDS.
 
     Bounds are inclusive ipaddress objects of the same address family. AWS
     records preserve overlapping service ranges and all original attributes
     present. Invalid ranges fail rather than generating negative evidence.
     """
+    if fmt == 'cidr_context':
+        for net, _ in parse_feed_records(path):
+            yield net.network_address, net.broadcast_address, {'prefix': str(net)}
+        return
     with text(path) as f:
-        if fmt == 'ip2asn':
+        if fmt == 'google_ranges':
+            for item in json.load(f)['prefixes']:
+                net = iplib.ip_network(item.get('ipv4Prefix') or item.get('ipv6Prefix'), strict=True)
+                yield net.network_address, net.broadcast_address, {'prefix': str(net)}
+        elif fmt in ('aof_exposure', 'aof_shodan'):
+            for row in csv_rows(f, ('ip', *CONTEXT_FIELDS[fmt])):
+                ip = iplib.ip_address(address(row['ip']))
+                yield ip, ip, {k: row[k] for k in CONTEXT_FIELDS[fmt] if row[k]}
+        elif fmt == 'aof_history':
+            for row in csv_rows(f, ('indicator', *CONTEXT_FIELDS[fmt])):
+                found = indicator_ip(row['indicator'])
+                if found:
+                    ip = iplib.ip_address(found)
+                    yield ip, ip, {k: row[k] for k in CONTEXT_FIELDS[fmt] if row[k]}
+        elif fmt == 'ip2asn':
             for line in f:
                 if not line.strip() or line.startswith('#'):
                     continue
@@ -900,7 +1052,7 @@ def indexed_records(path, fmt):
     if fmt == 'bgp':
         for net, origins in parse_bgp_records(path):
             yield ((net,) if net.prefixlen else ()), [str(net), origins]
-    elif fmt in ('ip2asn', 'aws_ranges'):
+    elif fmt in CONTEXT_FIELDS:
         for lo, hi, attrs in parse_context_records(path, fmt):
             yield iplib.summarize_address_range(lo, hi), attrs
     elif fmt in ('threatfox', 'urlhaus'):
@@ -998,7 +1150,7 @@ class SnapshotIndex:
         cache_key = (fmt, digest)
         status = 'HIT'
         if not dest.is_file() or (self.rebuild and cache_key not in self.used):
-            print(f'[index:{fmt}] BUILD {digest[:12]}', file=sys.stderr, flush=True)
+            print(f'Indexing {fmt}...', file=sys.stderr, flush=True)
             self._build(path, fmt, digest, dest)
             status = 'BUILT'
         db = sqlite3.connect(dest.resolve().as_uri() + '?mode=ro', uri=True)
@@ -1029,7 +1181,7 @@ class SnapshotIndex:
                 'records': info['records'],
                 'keys': info['keys'],
             }
-            print(f'[index:{fmt}] {status} | {info["records"]} records', file=sys.stderr, flush=True)
+            log(f'[index:{fmt}] {status} | {info["records"]} records')
             yield db, info
         finally:
             db.close()
@@ -1044,7 +1196,7 @@ class SnapshotIndex:
         """
         if fmt == 'bgp':
             found = {}
-        elif fmt in ('ip2asn', 'aws_ranges'):
+        elif fmt in CONTEXT_FIELDS:
             found = defaultdict(lambda: defaultdict(set))
         elif fmt in ('threatfox', 'urlhaus'):
             found = defaultdict(list)
@@ -1087,7 +1239,7 @@ class SnapshotIndex:
                     if fmt == 'bgp':
                         net, origins = payload
                         add_bgp_match(found, ip, iplib.ip_network(net), origins)
-                    elif fmt in ('ip2asn', 'aws_ranges'):
+                    elif fmt in CONTEXT_FIELDS:
                         for k, v in payload.items():
                             found[ip][k].add(v)
                     elif fmt in ('threatfox', 'urlhaus'):
@@ -1099,7 +1251,7 @@ class SnapshotIndex:
                             if v not in (None, ''):
                                 details[ip][k].add(str(v))
                 db.execute('DELETE FROM candidates')
-        if fmt in ('bgp', 'ip2asn', 'aws_ranges', 'threatfox', 'urlhaus'):
+        if fmt in ('bgp', 'threatfox', 'urlhaus') or fmt in CONTEXT_FIELDS:
             return found, info['records']
         return found, info['records'], details
 
@@ -1247,6 +1399,7 @@ class Cache:
             if not self.key:
                 raise ValueError('ABUSECH_AUTH_KEY not available')
             url = template.replace('{key}', quote(self.key, safe=''))
+        print(f'Downloading {name}...', file=sys.stderr, flush=True)
         with tempfile.TemporaryDirectory(dir=self.root, prefix='.partial-') as td:
             path = Path(td) / ('dataset.' + ext)
             try:
@@ -1287,7 +1440,7 @@ def auto_label(name):
         else 'local_bgp_' + name
         if name in ('bgp4', 'bgp6')
         else 'network_' + name
-        if name in ('ip2asn', 'aws_ranges')
+        if name in CONTEXT_NAMES
         else 'feed_' + name
     )
 
@@ -1341,7 +1494,6 @@ def acquire_auto(args):
         ):
             continue
         label = auto_label(name)
-        print(f'[{name}] checking cache', file=sys.stderr, flush=True)
         try:
             if name in ('bgp4', 'bgp6'):
                 path, record = cache.acquire(name, '', 'gz', 'bgp', args.bgp_date)
@@ -1351,7 +1503,7 @@ def acquire_auto(args):
                 path, record = cache.acquire(name, url, ext, fmt)
                 if name in ('threatfox', 'urlhaus'):
                     setattr(args, name, path)
-                elif fmt in ('ip2asn', 'aws_ranges'):
+                elif fmt in CONTEXT_FIELDS:
                     args.network_sources.append((name, path, fmt))
                 else:
                     args.feed.append((name, path))
@@ -1363,21 +1515,21 @@ def acquire_auto(args):
                     path, record, args.max_publisher_age_hours, pinned=path.name.startswith(name + '_')
                 ),
             }
-            sources[label] = record
-            print(f'[{name}] {record["cache_status"]} | {record["freshness"]}', file=sys.stderr, flush=True)
-            if record['publisher_freshness'] == 'STALE':
-                print(
-                    f'[{name}] WARNING: publisher content last updated {record["publisher_updated_utc"]}',
-                    file=sys.stderr,
-                    flush=True,
+            # A replay must repeat the original decision, not age with the clock.
+            if args.replay_data is None or 'evidence_stale' not in record:
+                record['evidence_stale'] = (
+                    record['freshness'] in ('STALE', 'UNKNOWN') or record['publisher_freshness'] == 'STALE'
                 )
+            sources[label] = record
+            log(f'[{name}] {record["cache_status"]} | {record["freshness"]}')
         except Exception as exc:
             # Credential-bearing transport errors are sanitized by acquire().
             reason = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
             failures[label] = {'status': 'UNAVAILABLE', 'reason': reason}
-            print(f'[{name}] unavailable: {reason}', file=sys.stderr, flush=True)
+            log(f'[{name}] unavailable: {reason}')
     if failures and args.strict_downloads:
-        raise ValueError('One or more requested sources unavailable; see diagnostics')
+        detail = '; '.join(f'{k} ({v["reason"]})' for k, v in failures.items())
+        raise ValueError(f'Requested sources unavailable: {detail}')
     return sources, failures, formats
 
 
@@ -1393,6 +1545,17 @@ def nonnegative_hours(value):
         return n
     except ValueError:
         raise argparse.ArgumentTypeError('Expected a finite non-negative number of hours') from None
+
+
+def positive_int(value):
+    """Validate a positive integer CLI option."""
+    try:
+        n = int(value)
+        if n < 1:
+            raise ValueError
+        return n
+    except ValueError:
+        raise argparse.ArgumentTypeError('Expected a positive integer') from None
 
 
 def feed_format(value):
@@ -1446,34 +1609,121 @@ def atomic_destination(path):
         tmp.unlink(missing_ok=True)
 
 
-def write_output(path, records, output_format):
+TABLE_COLUMNS = {
+    'ip': 'IP',
+    'block_suggestion': 'SUGGESTION',
+    'block_reasons': 'REASONS',
+    'aof_tools': 'AOF',
+    'network_ip2asn_country_code': 'CC',
+    'network_ip2asn_asn': 'ASN',
+    'network_ip2asn_as_description': 'NETWORK',
+}
+# Values that carry no finding; hidden when one address is shown in full.
+QUIET_VALUES = {'', 'False', '0', 'UNAVAILABLE', 'NOT_APPLICABLE'}
+
+
+def printable(value, width=48):
+    """Return feed text safe for a terminal: no control characters, bounded width."""
+    clean = ''.join(c if c.isprintable() else ' ' for c in str(value))
+    return clean if len(clean) <= width else clean[: width - 3] + '...'
+
+
+def format_table(records, columns, detailed):
+    """Render rows for people: aligned columns, or one finding per line for a single IP."""
+    if detailed and records:
+        shown = {
+            k: v
+            # The decision first, then the evidence behind it.
+            for k, v in sorted(records[0].items(), key=lambda x: (x[0] != 'ip', x[0][:6] != 'block_'))
+            if str(v) not in QUIET_VALUES and not str(v).startswith(('NO_MATCH_IN_SNAP', 'NOT_OBSERVED'))
+        }
+        width = max(map(len, shown))
+        return [f'{k:<{width}}  {printable(v, 160)}' for k, v in shown.items()]
+    table = [[TABLE_COLUMNS.get(c, c) for c in columns]]
+    table += [[printable(row[c]) for c in columns] for row in records]
+    widths = [max(map(len, cells)) for cells in zip(*table)]
+    return ['  '.join(f'{v:<{w}}' for v, w in zip(line, widths)).rstrip() for line in table]
+
+
+def select_columns(patterns, available):
+    """Resolve --columns names and wildcards, keeping ip first.
+
+    Raises:
+        ValueError: A name or wildcard matches no output column.
+    """
+    chosen = ['ip']
+    for pattern in patterns:
+        found = fnmatch.filter(available, pattern)
+        if not found:
+            raise ValueError(f'--columns: no column matches {pattern!r}')
+        chosen += [c for c in found if c not in chosen]
+    return chosen
+
+
+def write_output(path, records, columns, output_format, detailed=False):
     """Serialize the ordered result rows and hash the written bytes.
 
     Args:
         path: Destination Path.
-        records: Nonempty sequence of consistently keyed dictionaries.
-        output_format: csv or jsonl.
+        records: Sequence of dictionaries; may be empty after filtering.
+        columns: Column names to write, in order.
+        output_format: csv, jsonl or table.
+        detailed: Let table show every finding when there is a single row.
 
     Returns:
         SHA-256 digest of the written output.
 
     CSV uses UTF-8 with BOM and escapes formula-like values; JSONL uses
-    UTF-8 and preserves value types and strings.
+    UTF-8 and preserves value types and strings. table is for reading only.
     """
-    if output_format == 'jsonl':
-        with path.open('w', encoding='utf-8', newline='') as f:
+    with path.open('w', encoding='utf-8-sig' if output_format == 'csv' else 'utf-8', newline='') as f:
+        if output_format == 'jsonl':
             for row in records:
-                f.write(json.dumps(row, ensure_ascii=False, separators=(',', ':')) + '\n')
-    else:
-        with path.open('w', encoding='utf-8-sig', newline='') as f:
-            writer = csv.DictWriter(f, fieldnames=list(records[0]))
+                picked = {c: row[c] for c in columns}
+                f.write(json.dumps(picked, ensure_ascii=False, separators=(',', ':')) + '\n')
+        elif output_format == 'table':
+            f.writelines(line + '\n' for line in format_table(records, columns, detailed))
+        else:
+            writer = csv.DictWriter(f, fieldnames=columns, extrasaction='ignore')
             writer.writeheader()
             writer.writerows({k: csv_safe(v) for k, v in row.items()} for row in records)
     return sha(path)
 
 
-IP2ASN_FIELDS = ('range_start', 'range_end', 'asn', 'country_code', 'as_description')
-AWS_FIELDS = ('prefix', 'region', 'service', 'network_border_group')
+def summary_lines(manifest, files):
+    """Describe a finished run in a few lines; the manifest holds the full detail."""
+    summary = manifest['summary']
+    short = re.compile(r'^(?:feed_|report_|network_|local_bgp_|local_)')
+    counts = ', '.join(f'{n:,} {k}' for k, n in sorted(summary['block_suggestion'].items()))
+    total = summary['available_threat_sources'] + summary['unavailable_threat_sources']
+    lines = [
+        f'{summary["unique_ips"]:,} IP{"s" * (summary["unique_ips"] > 1)}: {counts}',
+        f'Threat sources: {summary["available_threat_sources"]} of {total} available',
+    ]
+    if summary['aof_class']:
+        found = ', '.join(
+            f'{summary["aof_class"][k]:,} {k}' for k in AOF_CLASSES if k in summary['aof_class']
+        )
+        lines.append(f'Agentic frameworks: {found}')
+    for label, failure in manifest['unavailable_sources'].items():
+        lines.append(f'Unavailable: {short.sub("", label)} ({failure["reason"]})')
+    for label in summary['publisher_stale_sources']:
+        updated = manifest['sources'][label]['publisher_updated_utc'][:10]
+        lines.append(f'WARNING: {short.sub("", label)} has not been updated by its publisher since {updated}')
+    old = [k for k, v in manifest['sources'].items() if v.get('freshness') == 'STALE' and 'cache_status' in v]
+    if old:
+        lines.append(
+            f'WARNING: {len(old)} sources come from an old cache and do not support blocking; use --refresh'
+        )
+    if summary['unique_ips'] > 1:
+        for net in manifest['networks'][:3]:
+            lines.append(
+                f'Network: AS{net["asn"]} {printable(net["as_description"])}, '
+                f'{net["ips"]:,} IPs, {net["block_candidates"]:,} candidates'
+            )
+    return lines + [f'{name}: {path}' for name, path in files if path and path != Path('-')]
+
+
 IOC_FIELDS = {
     'threatfox': (
         'ioc_id',
@@ -1497,21 +1747,197 @@ def auto_fields(label):
     This keeps automatic-source columns present when acquisition fails.
     The status suffix is set separately by the caller.
     """
-    if label == 'network_ip2asn':
-        return IP2ASN_FIELDS
-    if label == 'network_aws_ranges':
-        return AWS_FIELDS
+    if label.startswith('network_'):
+        return CONTEXT_FIELDS[AUTO_SOURCES[label.removeprefix('network_')][2]]
     if label.startswith('local_bgp_'):
         return ('prefix', 'origins')
     if label == 'local_threatfox':
         return ('record_count', *IOC_FIELDS['threatfox'], 'reference_domains')
     if label == 'local_urlhaus':
         return ('record_count', *IOC_FIELDS['urlhaus'])
-    if label == 'feed_ipsum':
-        return ('matched_prefixes', 'list_count')
-    if label in ('feed_spamhaus4', 'feed_spamhaus6'):
-        return ('matched_prefixes', 'sbl_id', 'rir')
-    return ('matched_prefixes',)
+    return ('matched_prefixes', *FEED_FIELDS.get(AUTO_SOURCES[label.removeprefix('feed_')][2], ()))
+
+
+SUGGESTIONS = ('BLOCK_CANDIDATE', 'REVIEW', 'DO_NOT_BLOCK', 'NO_EVIDENCE', 'NOT_ASSESSED')
+
+
+def classify_aof(row):
+    """Combine every AOF source into one class, the tools named and the latest date.
+
+    REPORTED_IN_ATTACK: named in a published attack report.
+    CONSOLE_SEEN: a framework console is currently seen on the address.
+    CONSOLE_PAST: one was seen or reported before; the tenant may have changed.
+    """
+    tools, dates, found = set(), set(), set()
+    for name, kind, tool in (
+        ('feed_aof_reported', 'REPORTED_IN_ATTACK', ''),
+        ('network_aof_exposure', 'CONSOLE_SEEN', ''),
+        ('network_aof_shodan_artex', 'CONSOLE_SEEN', 'artex'),
+        ('network_aof_shodan_cairn', 'CONSOLE_SEEN', 'cairn'),
+        ('network_aof_shodan_cyberstrikeai', 'CONSOLE_SEEN', 'cyberstrikeai'),
+        ('network_aof_history', 'CONSOLE_PAST', 'artex'),
+    ):
+        if row.get(name + '_status') != 'MATCH':
+            continue
+        found.add(kind)
+        named = tool or row.get(f'{name}_framework') or row.get(f'{name}_tools') or ''
+        tools |= {x.strip().lower() for x in named.split('|')} - {''}
+        for field in ('last_seen', 'reported', 'first_reported'):
+            dates |= set(row.get(f'{name}_{field}', '').split('|')) - {''}
+    return next((k for k in AOF_CLASSES if k in found), ''), '|'.join(sorted(tools)), max(dates, default='')
+
+
+def rate_iocs(kind, records, fetched_utc, max_age_days):
+    """Rate the ThreatFox or URLhaus records matched by one address.
+
+    ThreatFox exports its whole history, so a hit may describe a server that was
+    cleaned up years ago. Age is counted back from retrieval, so replays agree.
+
+    Returns:
+        'confirmed': a recent record with high confidence or a URL still online.
+        'weak': recent, but low confidence or offline.
+        'stale': no record with a date inside the limit.
+    """
+    fetched = datetime.fromisoformat(fetched_utc)
+    rating = 'stale'
+    for record in records:
+        for field in ('last_seen_utc', 'first_seen_utc', 'last_online', 'dateadded'):
+            try:
+                seen = datetime.fromisoformat(record.get(field, '').strip()).replace(tzinfo=timezone.utc)
+            except ValueError:
+                continue
+            if fetched - seen <= timedelta(days=max_age_days):
+                if kind == 'threatfox':
+                    level = record['confidence_level']
+                    confirmed = level.isdigit() and int(level) >= THREATFOX_CONFIRMED
+                else:
+                    confirmed = record['url_status'] == 'online'
+                if confirmed:
+                    return 'confirmed'
+                rating = 'weak'
+    return rating
+
+
+def suggest_block(row, labels, stale, confirmed, protected, unchecked, min_providers, min_ipsum):
+    """Turn one row's datapoints into an explained blocking suggestion.
+
+    Inbound and outbound are judged separately: one report of an attack plus one
+    report of a malware server are not two opinions about the same traffic.
+
+    Args:
+        row: Enriched output row.
+        labels: Matched threat-evidence labels.
+        stale: Subset of labels whose evidence is too old to act on.
+        confirmed: Subset of malware-server labels strong enough by themselves.
+        protected: Names of user never-block lists containing the address.
+        unchecked: Guard sources that were not available for this address.
+        min_providers: Distinct publishers, IPsum excluded, that suffice.
+        min_ipsum: IPsum list count that suffices by itself.
+
+    Returns:
+        Tuple (suggestion, reason codes, directions). Every rule that applied is
+        named in the reasons. Protection always wins over evidence.
+    """
+    reasons = []
+    ip = iplib.ip_address(row['ip'])
+    # Python calls multicast and some reserved ranges global.
+    if not ip.is_global or ip.is_multicast or ip.is_reserved:
+        reasons.append('NON_GLOBAL_ADDRESS')
+    reasons += [f'NEVER_BLOCK_LIST:{name}' for name in protected]
+    services = set(row.get('network_aws_ranges_service', '').split('|'))
+    if (
+        services & AWS_SHARED_SERVICES
+        or any(row.get(f'network_cloudflare{v}_status') == 'MATCH' for v in (4, 6))
+        or 'cdn' in row.get('network_aof_exposure_network', '').split('|')
+    ):
+        reasons.append('SHARED_CDN')
+    if row.get('network_googlebot_status') == 'MATCH':
+        reasons.append('SEARCH_CRAWLER')
+    protected_address = bool(reasons)
+
+    fresh = set(labels) - set(stale)
+    by_direction = {
+        d: {x for x in fresh if d in DIRECTIONS.get(x, BOTH_DIRECTIONS)} for d in (INBOUND, OUTBOUND)
+    }
+    strong = {
+        d for d, found in by_direction.items() if provider_count(found - {'feed_ipsum'}) >= min_providers
+    }
+    if fresh & {'feed_spamhaus4', 'feed_spamhaus6'}:
+        reasons.append('SPAMHAUS_DROP')
+        strong = {INBOUND, OUTBOUND}
+    providers = provider_count(by_direction[INBOUND] - {'feed_ipsum'})
+    if providers:
+        reasons.append(f'PROVIDERS:{providers}')
+    ipsum = int(row.get('feed_ipsum_list_count') or 0) if 'feed_ipsum' in fresh else 0
+    if ipsum:
+        reasons.append(f'IPSUM_LISTS:{ipsum}')
+        if ipsum >= min_ipsum:
+            strong.add(INBOUND)
+    for label in sorted(fresh):
+        if DIRECTIONS.get(label) == (OUTBOUND,):
+            name = label.split('_', 1)[1]
+            reasons.append(f'MALWARE_SERVER:{name}' if label in confirmed else f'MALWARE_SERVER_WEAK:{name}')
+            if label in confirmed:
+                strong.add(OUTBOUND)
+    if stale:
+        reasons.append('STALE_EVIDENCE')
+    context = False
+    if row['aof_class']:
+        reasons.append(AOF_CLASSES[row['aof_class']])
+        context = True
+    if row.get('network_tor_exit_status') == 'MATCH':
+        reasons.append('TOR_EXIT')
+        context = True
+
+    if protected_address:
+        suggestion = 'DO_NOT_BLOCK'
+    elif strong and unchecked:
+        reasons += [f'GUARD_NOT_CHECKED:{name}' for name in unchecked]
+        suggestion = 'REVIEW'
+    elif strong:
+        suggestion = 'BLOCK_CANDIDATE'
+    elif labels or context:
+        suggestion = 'REVIEW'
+    elif row['public_evidence_status'] == 'NOT_ASSESSED':
+        suggestion = 'NOT_ASSESSED'
+    else:
+        suggestion = 'NO_EVIDENCE'
+    directions = strong or {d for d, found in by_direction.items() if found}
+    return suggestion, reasons, sorted(directions)
+
+
+def write_blocklist(path, rows, fmt, direction, header):
+    """Write the BLOCK_CANDIDATE addresses for one traffic direction.
+
+    Only single addresses from the input are written; ranges are never widened.
+    plain is one address per line with a comment header. aws-waf is one IP set
+    body per family, since an AWS WAF IP set holds a single family.
+
+    Returns:
+        Tuple (address count, SHA-256 of the file).
+    """
+    chosen = [
+        r for r in rows if r['block_suggestion'] == 'BLOCK_CANDIDATE' and direction in r['block_direction']
+    ]
+    with path.open('w', encoding='utf-8', newline='') as f:
+        if fmt == 'aws-waf':
+            json.dump(
+                {
+                    f'IPV{v}': {
+                        'IPAddressVersion': f'IPV{v}',
+                        'Addresses': [
+                            f'{r["ip"]}/{32 if v == 4 else 128}' for r in chosen if r['ip_version'] == v
+                        ],
+                    }
+                    for v in (4, 6)
+                },
+                f,
+                indent=2,
+            )
+        else:
+            f.writelines(f'# {line}\n' for line in header)
+            f.writelines(r['ip'] + '\n' for r in chosen)
+    return len(chosen), sha(path)
 
 
 def main():
@@ -1523,11 +1949,29 @@ def main():
     """
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--version', action='version', version=VERSION)
-    p.add_argument('input', type=Path, help='TXT/CSV IP list, with or without header; - for stdin')
+    p.add_argument('input', nargs='+', help='IP list file (TXT/CSV), one or more addresses, or - for stdin')
     p.add_argument(
-        '-o', '--output', type=Path, help='Output file (default INPUT.enriched.csv/jsonl), or - for stdout'
+        '-o',
+        '--output',
+        type=Path,
+        help='Output file, or - for stdout (default: INPUT.enriched.csv; terminal for addresses and tables)',
     )
-    p.add_argument('--output-format', choices=('csv', 'jsonl'), default='csv')
+    p.add_argument(
+        '--output-format',
+        choices=('csv', 'jsonl', 'table'),
+        help='Default: csv for a file, table for addresses',
+    )
+    p.add_argument(
+        '--only',
+        action='append',
+        choices=SUGGESTIONS,
+        help='Write only rows with this suggestion; repeatable',
+    )
+    p.add_argument(
+        '--columns',
+        help='Comma-separated columns to write; wildcards allowed, e.g. "block_*,local_threatfox_*"',
+    )
+    p.add_argument('-v', '--verbose', action='store_true', help='Show the cache status of every source')
     p.add_argument(
         '--engine',
         choices=('sqlite', 'scan'),
@@ -1578,6 +2022,44 @@ def main():
         type=pair,
         default=[],
         help='Preprocessed per-IP CSV e.g. RPKI/RIR/RIS, LABEL=PATH; repeatable',
+    )
+    p.add_argument(
+        '--never-block',
+        action='append',
+        type=pair,
+        default=[],
+        help='Local IP/CIDR list that must never be suggested for blocking, NAME=PATH; repeatable',
+    )
+    p.add_argument('--blocklist', type=Path, help='Also write BLOCK_CANDIDATE addresses to this file')
+    p.add_argument('--blocklist-format', choices=('plain', 'aws-waf'), default='plain')
+    p.add_argument(
+        '--blocklist-direction',
+        choices=('inbound', 'outbound'),
+        default='inbound',
+        help='inbound: addresses reported attacking (WAF, edge); outbound: malware servers (proxy, egress)',
+    )
+    p.add_argument(
+        '--blocklist-ttl-days', type=positive_int, default=7, help='Expiry written in the plain header (7)'
+    )
+    p.add_argument(
+        '--block-min-providers',
+        type=positive_int,
+        default=2,
+        help='Distinct publishers, excluding IPsum, that make a candidate (default 2)',
+    )
+    p.add_argument(
+        '--block-min-ipsum', type=positive_int, default=3, help='IPsum list count that makes a candidate (3)'
+    )
+    p.add_argument(
+        '--block-max-ioc-age-days',
+        type=positive_int,
+        default=30,
+        help='Older ThreatFox/URLhaus records do not support blocking (default 30)',
+    )
+    p.add_argument(
+        '--allow-unchecked-guards',
+        action='store_true',
+        help='Allow candidates when CDN/crawler ranges were not checked; risks blocking shared services',
     )
     p.add_argument('--threatfox', type=Path, help='Local raw 15-column full CSV or CSV ZIP')
     p.add_argument('--urlhaus', type=Path, help='Local raw 9-column recent CSV or CSV ZIP')
@@ -1643,7 +2125,20 @@ def main():
         help='Optional UTC date for CAIDA snapshot (nearest available day on or before date)',
     )
     args = p.parse_args()
+    global VERBOSE
+    VERBOSE = args.verbose
     args.network_sources = []
+    args.columns = [c.strip() for c in args.columns.split(',') if c.strip()] if args.columns else None
+    addresses = None
+    if len(args.input) > 1 or is_address(args.input[0]):
+        wrong = [x for x in args.input if not is_address(x)]
+        if wrong:
+            p.error(f'Give one file or only IP addresses; not an address: {wrong[0]}')
+        addresses = '\n'.join(args.input)
+    args.input = Path('-') if addresses else Path(args.input[0])
+    args.output_format = args.output_format or ('table' if addresses and args.output is None else 'csv')
+    if args.output is None and args.output_format == 'table':
+        args.output = Path('-')
     if args.rebuild_index and args.engine != 'sqlite':
         p.error('--rebuild-index requires the sqlite engine')
     if (args.refresh or args.auto_source or args.strict_downloads or args.bgp_date) and not args.auto:
@@ -1659,6 +2154,12 @@ def main():
         args.replay_data = json.loads(args.replay_manifest.read_text(encoding='utf-8'))
         if not isinstance(args.replay_data, dict) or not isinstance(args.replay_data.get('sources'), dict):
             p.error('Invalid replay manifest')
+    if args.blocklist and args.replay_manifest:
+        p.error(
+            '--blocklist conflicts with --replay-manifest: a past snapshot must not drive a current block'
+        )
+    if args.blocklist == Path('-'):
+        p.error('--blocklist needs a file path')
     args.source_max_ages = dict(args.source_max_age)
     args.manual_formats = dict(args.feed_format)
     if set(args.manual_formats) - {name for name, _ in args.feed}:
@@ -1673,7 +2174,7 @@ def main():
     if args.input == Path('-'):
         with tempfile.TemporaryDirectory(prefix='cti-input-') as td:
             args.input = Path(td) / 'stdin.txt'
-            args.input.write_text(sys.stdin.read(), encoding='utf-8')
+            args.input.write_text(addresses or sys.stdin.read(), encoding='utf-8')
             run(args, p)
     else:
         run(args, p)
@@ -1693,7 +2194,7 @@ def run(args, p):
     as safety or assigning incident attribution.
     """
     ips, input_stats = load_input(args.input)
-    for destination in (args.output, args.manifest):
+    for destination in (args.output, args.manifest, args.blocklist):
         if (
             destination is not None
             and destination != Path('-')
@@ -1701,16 +2202,16 @@ def run(args, p):
             and not stat.S_ISREG(destination.stat().st_mode)
         ):
             p.error(
-                'Output and manifest must be regular files; use -o - with shell redirection for device files'
+                'Output, manifest and blocklist must be regular files; use -o - with shell redirection for device files'
             )
     if (args.auto or args.engine == 'sqlite') and any(
         x is not None and x.resolve().is_relative_to(args.cache_dir.resolve())
-        for x in (args.output, args.manifest)
+        for x in (args.output, args.manifest, args.blocklist)
         if x != Path('-')
     ):
-        p.error('Output and manifest must be outside the dataset cache')
+        p.error('Output, manifest and blocklist must be outside the dataset cache')
     paths = [args.input, args.threatfox, args.urlhaus, args.replay_manifest] + [
-        x[1] for x in args.feed + args.report + args.bgp + args.attributes
+        x[1] for x in args.feed + args.report + args.bgp + args.attributes + args.never_block
     ]
     paths = [x.resolve() for x in paths if x is not None]
     if args.output.resolve() in paths or (
@@ -1718,6 +2219,10 @@ def run(args, p):
         and (args.manifest.resolve() in paths or args.manifest.resolve() == args.output.resolve())
     ):
         p.error('Output/manifest must not overwrite input files')
+    if args.blocklist and args.blocklist.resolve() in paths + [
+        x.resolve() for x in (args.output, args.manifest) if x is not None
+    ]:
+        p.error('Blocklist must not overwrite another input or output')
     auto_meta, unavailable, formats = acquire_auto(args) if args.auto else ({}, {}, {})
     formats.update(args.manual_formats)
     targets = set(ips)
@@ -1735,7 +2240,7 @@ def run(args, p):
 
     manifest = {
         'version': VERSION,
-        'schema_version': '3.0',
+        'schema_version': '3.1',
         'python_version': sys.version.split()[0],
         'processed_utc': utc(),
         'sources': {},
@@ -1770,9 +2275,17 @@ def run(args, p):
         'max_publisher_age_hours': args.max_publisher_age_hours,
         'stale_if_error': args.stale_if_error,
         'output_format': args.output_format,
+        'only': args.only,
+        'columns': args.columns,
         'stable_output': args.stable_output,
         'manual_formats': args.manual_formats,
         'engine': args.engine,
+        'block_policy': {
+            'min_providers': args.block_min_providers,
+            'min_ipsum': args.block_min_ipsum,
+            'max_ioc_age_days': args.block_max_ioc_age_days,
+            'allow_unchecked_guards': args.allow_unchecked_guards,
+        },
         'index_revision': INDEX_REVISION if store is not None else None,
     }
     meta('input', args.input)
@@ -1828,13 +2341,21 @@ def run(args, p):
         label = 'network_' + name
         digest, (found, n) = correlate(label, path, fmt, lambda: context_matches(path, index, fmt))
         meta(label, path, digest=digest, records=n, matched=len(found), kind='context', format=fmt)
-        fields = IP2ASN_FIELDS if fmt == 'ip2asn' else AWS_FIELDS
+        fields = CONTEXT_FIELDS[fmt]
         for ip, row in rows.items():
             match = found.get(ip, {})
             row[label + '_status'] = 'MATCH' if match else 'NO_MATCH_IN_SNAPSHOT'
             for field in fields:
                 row[label + '_' + field] = pack(match.get(field, ()))
+    protected = defaultdict(list)
+    for name, path in args.never_block:
+        found, n, _ = list_matches(path, index)
+        meta('never_block_' + name, path, records=n, matched=len(found), kind='policy')
+        for ip in found:
+            protected[ip].append(name)
     newmatches = defaultdict(set)
+    stale = defaultdict(set)
+    confirmed = defaultdict(set)
     for prefix, sources in [('feed_', args.feed), ('report_', args.report)]:
         for name, path in sources:
             label = prefix + name
@@ -1852,8 +2373,8 @@ def run(args, p):
                         if ip in found
                         else ''
                     )
-                elif fmt == 'spamhaus':
-                    for field in ('sbl_id', 'rir'):
+                else:
+                    for field in FEED_FIELDS.get(fmt, ()):
                         row[label + '_' + field] = pack(details[ip].get(field, ())) if ip in found else ''
                 if ip in found:
                     newmatches[ip].add(label)
@@ -1889,6 +2410,12 @@ def run(args, p):
                 row[label + '_reference_domains'] = pack(domain(r['reference']) for r in rec)
             if rec:
                 newmatches[ip].add(label)
+                fetched = auto_meta.get(label, {}).get('fetched_utc') or manifest['processed_utc']
+                rating = rate_iocs(kind, rec, fetched, args.block_max_ioc_age_days)
+                if rating == 'stale':
+                    stale[ip].add(label)
+                elif rating == 'confirmed':
+                    confirmed[ip].add(label)
     available_threat_sources = len(args.feed) + len(args.report) + bool(args.threatfox) + bool(args.urlhaus)
     unavailable_threat_sources = sum(
         not label.startswith(('local_bgp_', 'network_')) for label in unavailable
@@ -1923,6 +2450,32 @@ def run(args, p):
             if available_threat_sources
             else 'NOT_ASSESSED'
         )
+        stale[ip] |= {x for x in newmatches[ip] if auto_meta.get(x, {}).get('evidence_stale')}
+        row['aof_class'], row['aof_tools'], row['aof_last_seen'] = classify_aof(row)
+        review_by = row.get('feed_aof_reported_review_by', '')
+        fetched = auto_meta.get('feed_aof_reported', {}).get('fetched_utc') or manifest['processed_utc']
+        if review_by and max(review_by.split('|')) < fetched[:10]:
+            stale[ip].add('feed_aof_reported')
+        if 'feed_feodo' in newmatches[ip]:  # Feodo lists only verified botnet controllers.
+            confirmed[ip].add('feed_feodo')
+        unchecked = [
+            name
+            for name in GUARDS[row['ip_version']]
+            if row.get(f'network_{name}_status') not in ('MATCH', 'NO_MATCH_IN_SNAPSHOT')
+        ]
+        suggestion, reasons, directions = suggest_block(
+            row,
+            newmatches[ip],
+            stale[ip],
+            confirmed[ip],
+            protected[ip],
+            [] if args.allow_unchecked_guards else unchecked,
+            args.block_min_providers,
+            args.block_min_ipsum,
+        )
+        row['block_suggestion'] = suggestion
+        row['block_reasons'] = '|'.join(reasons)
+        row['block_direction'] = '|'.join(directions)
         row['processed_utc'] = '' if args.stable_output else manifest['processed_utc']
     first = (
         'ip',
@@ -1937,6 +2490,12 @@ def run(args, p):
         'matched_source_count',
         'matched_provider_count',
         'matched_sources',
+        'block_suggestion',
+        'block_reasons',
+        'block_direction',
+        'aof_class',
+        'aof_tools',
+        'aof_last_seen',
     )
     columns = list(first) + sorted(set(next(iter(rows.values()))) - set(first))
     sorted_rows = [
@@ -1945,6 +2504,13 @@ def run(args, p):
             rows.values(), key=lambda r: (iplib.ip_address(r['ip']).version, int(iplib.ip_address(r['ip'])))
         )
     ]
+    written = [r for r in sorted_rows if not args.only or r['block_suggestion'] in args.only]
+    if args.columns:
+        columns = select_columns(args.columns, columns)
+    elif args.output_format == 'table':
+        any_aof = any(r['aof_class'] for r in written)
+        columns = [c for c in TABLE_COLUMNS if c in columns and (any_aof or c != 'aof_tools')]
+    detailed = len(sorted_rows) == 1 and not args.columns
     source_summary = {}
     for label, record in manifest['sources'].items():
         if 'matched' in record:
@@ -1960,9 +2526,21 @@ def run(args, p):
     if store is not None:
         manifest['derived_indexes'] = {f'{fmt}:{digest}': info for (fmt, digest), info in store.used.items()}
     manifest['evidence_groups'] = dict(Counter(row['public_evidence_status'] for row in rows.values()))
+    networks = defaultdict(Counter)
+    for row in rows.values():
+        asn = row.get('network_ip2asn_asn')
+        if asn:
+            key_ = (asn, row['network_ip2asn_as_description'])
+            networks[key_].update(ips=1, block_candidates=row['block_suggestion'] == 'BLOCK_CANDIDATE')
+    manifest['networks'] = [
+        {'asn': asn, 'as_description': name, **counts}
+        for (asn, name), counts in sorted(networks.items(), key=lambda x: (-x[1]['ips'], x[0]))[:25]
+    ]
     manifest['limitations'].extend(
         [
             'Cache freshness is time since retrieval, not necessarily time since publisher observation.',
+            'Block suggestions apply fixed rules to public data; they do not know your users, partners or traffic.',
+            'An AOF console seen on an address does not mean it attacked anyone.',
             'An IP list alone cannot establish actual traffic, operator identity, exploit success, or campaign attribution.',
             'Feed/report source counts are not an independent-source confidence score.',
             'JSONL preserves raw feed strings; CSV escapes spreadsheet formula-like strings.',
@@ -1971,15 +2549,41 @@ def run(args, p):
     if args.output == Path('-'):
         with tempfile.TemporaryDirectory(prefix='cti-output-') as td:
             temp = Path(td) / ('output.' + args.output_format)
-            output_hash = write_output(temp, sorted_rows, args.output_format)
+            output_hash = write_output(temp, written, columns, args.output_format, detailed)
             with temp.open('rb') as f:
                 shutil.copyfileobj(f, sys.stdout.buffer)
             sys.stdout.buffer.flush()
     else:
         with atomic_destination(args.output) as temp:
-            output_hash = write_output(temp, sorted_rows, args.output_format)
+            output_hash = write_output(temp, written, columns, args.output_format, detailed)
+    blocklist = None
+    if args.blocklist:
+        now = datetime.now(timezone.utc)
+        header = [
+            f'CTI Enrich {VERSION} blocklist, direction: {args.blocklist_direction}',
+            'Review before use. Matches are reports, not proof. Regenerate instead of extending.',
+        ]
+        if not args.stable_output:
+            expires = now + timedelta(days=args.blocklist_ttl_days)
+            header.append(
+                f'generated_utc: {now:%Y-%m-%dT%H:%M:%SZ}  expires_utc: {expires:%Y-%m-%dT%H:%M:%SZ}'
+            )
+        with atomic_destination(args.blocklist) as temp:
+            count, digest = write_blocklist(
+                temp, sorted_rows, args.blocklist_format, args.blocklist_direction.upper(), header
+            )
+        blocklist = {
+            'file': args.blocklist.name,
+            'format': args.blocklist_format,
+            'direction': args.blocklist_direction,
+            'addresses': count,
+            'sha256': digest,
+        }
+    manifest['blocklist'] = blocklist
     manifest['summary'] = {
         **input_stats,
+        'block_suggestion': dict(Counter(r['block_suggestion'] for r in rows.values())),
+        'aof_class': dict(Counter(r['aof_class'] for r in rows.values() if r['aof_class'])),
         'unique_ips': len(rows),
         'public_evidence_status': dict(Counter(r['public_evidence_status'] for r in rows.values())),
         'threat_source_coverage': local_coverage,
@@ -1989,19 +2593,23 @@ def run(args, p):
             k for k, v in auto_meta.items() if v['publisher_freshness'] == 'STALE'
         ),
         'output_sha256': output_hash,
-        'output_columns': len(sorted_rows[0]),
+        'output_rows': len(written),
+        'output_columns': len(columns),
         'unavailable_sources': len(unavailable),
     }
     if args.manifest:
         with atomic_destination(args.manifest) as tmp:
             tmp.write_text(json.dumps(manifest, indent=2), encoding='utf-8')
-    stream = sys.stderr if args.output == Path('-') else sys.stdout
-    print(json.dumps(manifest['summary'], indent=2), file=stream)
-    print(args.output_format.upper() + ': ' + str(args.output), file=stream)
+    files = [('Output', args.output), ('Blocklist', args.blocklist), ('Manifest', args.manifest)]
+    # stdout carries only results, so it stays safe to pipe.
+    print('\n'.join(summary_lines(manifest, files)), file=sys.stderr)
 
 
 if __name__ == '__main__':
     try:
         main()
+    except BrokenPipeError:
+        # The reader closed early, e.g. "| head". Silence the flush at exit too.
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
     except (ValueError, OSError, csv.Error, zipfile.BadZipFile, EOFError, sqlite3.Error) as exc:
         sys.exit(f'ERROR: {exc}')
