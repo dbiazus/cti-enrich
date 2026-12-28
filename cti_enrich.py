@@ -16,6 +16,7 @@ import csv
 import fnmatch
 import gzip
 import hashlib
+import http.client
 import io
 import ipaddress as iplib
 import itertools
@@ -40,7 +41,7 @@ from email.utils import parsedate_to_datetime
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 
-VERSION = '4.1.0'
+VERSION = '4.1.1'
 VERBOSE = False
 
 
@@ -647,13 +648,14 @@ class HTTPSOnly(urllib.request.HTTPRedirectHandler):
 OPENER = urllib.request.build_opener(HTTPSOnly())
 
 
-def stream_download(url, path, limit=256 * 1024 * 1024):
+def stream_download(url, path, limit=256 * 1024 * 1024, attempts=3):
     """Stream one HTTPS publisher resource into a local file.
 
     Args:
         url: Publisher resource URL.
         path: Destination Path, overwritten if already present.
         limit: Maximum downloaded byte count (default 256 MiB).
+        attempts: Connections to try when the server closes one early.
 
     Returns:
         Actual number of bytes written.
@@ -663,37 +665,60 @@ def stream_download(url, path, limit=256 * 1024 * 1024):
         OSError: Transport or local I/O failure.
 
     Uses a 90-second socket timeout and writes periodic progress to stderr.
+    A cut transfer resumes with an HTTP Range request when the server allows
+    it, and starts over otherwise.
     """
     if urlsplit(url).scheme != 'https':
         raise ValueError('HTTPS required')
-    req = urllib.request.Request(
-        url, headers={'User-Agent': f'CTI-Enrichment/{VERSION}', 'Accept-Encoding': 'identity'}
-    )
-    size = 0
+    size = expected = 0
     started = last = time.monotonic()
-    with OPENER.open(req, timeout=90) as response, path.open('wb') as f:
-        length = int(response.headers.get('Content-Length') or 0)
-        if length > limit:
-            raise ValueError('Download exceeds size limit')
-        while True:
-            chunk = response.read(256 * 1024)
-            if not chunk:
-                break
-            size += len(chunk)
-            if size > limit:
-                raise ValueError('Download exceeds size limit')
-            f.write(chunk)
-            now = time.monotonic()
-            if now - last >= 5:
+    with path.open('wb') as f:
+        for attempt in range(1, attempts + 1):
+            headers = {'User-Agent': f'CTI-Enrichment/{VERSION}', 'Accept-Encoding': 'identity'}
+            if size:
+                headers['Range'] = f'bytes={size}-'
+            try:
+                with OPENER.open(urllib.request.Request(url, headers=headers), timeout=90) as response:
+                    length = int(response.headers.get('Content-Length') or 0)
+                    if size and response.status != 206:
+                        # The server ignored the range: start again from zero.
+                        f.seek(0)
+                        f.truncate()
+                        size = 0
+                    expected = size + length if length else 0
+                    if expected > limit:
+                        raise ValueError('Download exceeds size limit')
+                    while True:
+                        chunk = response.read(256 * 1024)
+                        if not chunk:
+                            break
+                        size += len(chunk)
+                        if size > limit:
+                            raise ValueError('Download exceeds size limit')
+                        f.write(chunk)
+                        now = time.monotonic()
+                        if now - last >= 5:
+                            rate = size * 8 / max(now - started, 1) / 1e6
+                            total = f' of {expected / 1e6:.1f}' if expected else ''
+                            print(
+                                f'  {size / 1e6:.1f}{total} MB | {rate:.2f} Mbps', file=sys.stderr, flush=True
+                            )
+                            last = now
+            except (http.client.IncompleteRead, ConnectionError, TimeoutError):
+                pass
+            if size and (not expected or size == expected):
+                return size
+            if attempt < attempts:
                 print(
-                    f'  {size / 1e6:.1f} MB | {size * 8 / max(now - started, 1) / 1e6:.2f} Mbps',
+                    f'  connection closed early; retrying ({attempt + 1}/{attempts})',
                     file=sys.stderr,
                     flush=True,
                 )
-                last = now
-        if not size or (length and size != length):
-            raise ValueError('Empty or incomplete download')
-    return size
+    if not size:
+        raise ValueError('Empty download')
+    raise ValueError(
+        f'connection closed after {size / 1e6:.1f} of {expected / 1e6:.1f} MB, {attempts} attempts'
+    )
 
 
 def discover_bgp(version, day, cache_dir):
@@ -1313,6 +1338,15 @@ class Cache:
         # A pinned replay still reports actual cache age.
         return path, {**record, **freshness(record, max_age), 'cache_status': 'REPLAY', 'replay_pinned': True}
 
+    def describe(self, exc):
+        """Explain a failed download or parse without revealing the API key."""
+        detail = ' '.join(str(exc).split())[:200]
+        for secret in {self.key, quote(self.key or '', safe='')} - {None, ''}:
+            detail = detail.replace(secret, '***')
+        code = getattr(exc, 'code', None)
+        kind = f'HTTP {code}' if isinstance(code, int) else type(exc).__name__
+        return f'{kind}: {detail}' if detail and detail != kind else kind
+
     def acquire(self, name, template, ext, fmt, day=None):
         """Return a verified cached or newly fetched automatic dataset.
 
@@ -1406,12 +1440,7 @@ class Cache:
                 size = stream_download(url, path)
                 records = validate_download(path, fmt)
             except Exception as exc:
-                code = getattr(exc, 'code', None)
-                raise ValueError(
-                    'Download or validation failed: '
-                    + type(exc).__name__
-                    + (f' HTTP {code}' if isinstance(code, int) else '')
-                ) from None
+                raise ValueError(self.describe(exc)) from None
             digest = sha(path)
             dest = self.root / (label + '-' + digest + '.' + ext)
             record = {
@@ -1716,7 +1745,7 @@ def summary_lines(manifest, files):
             f'WARNING: {len(old)} sources come from an old cache and do not support blocking; use --refresh'
         )
     if summary['unique_ips'] > 1:
-        for net in manifest['networks'][:3]:
+        for net in [n for n in manifest['networks'] if n['ips'] > 1][:3]:
             lines.append(
                 f'Network: AS{net["asn"]} {printable(net["as_description"])}, '
                 f'{net["ips"]:,} IPs, {net["block_candidates"]:,} candidates'
@@ -1818,7 +1847,7 @@ def rate_iocs(kind, records, fetched_utc, max_age_days):
     return rating
 
 
-def suggest_block(row, labels, stale, confirmed, protected, unchecked, min_providers, min_ipsum):
+def suggest_block(row, labels, stale, confirmed, protected, unchecked, min_providers, min_ipsum, local=()):
     """Turn one row's datapoints into an explained blocking suggestion.
 
     Inbound and outbound are judged separately: one report of an attack plus one
@@ -1833,6 +1862,7 @@ def suggest_block(row, labels, stale, confirmed, protected, unchecked, min_provi
         unchecked: Guard sources that were not available for this address.
         min_providers: Distinct publishers, IPsum excluded, that suffice.
         min_ipsum: IPsum list count that suffices by itself.
+        local: Labels of the user's own --feed and --report files.
 
     Returns:
         Tuple (suggestion, reason codes, directions). Every rule that applied is
@@ -1865,9 +1895,11 @@ def suggest_block(row, labels, stale, confirmed, protected, unchecked, min_provi
     if fresh & {'feed_spamhaus4', 'feed_spamhaus6'}:
         reasons.append('SPAMHAUS_DROP')
         strong = {INBOUND, OUTBOUND}
-    providers = provider_count(by_direction[INBOUND] - {'feed_ipsum'})
+    providers = provider_count(by_direction[INBOUND] - {'feed_ipsum'} - set(local))
     if providers:
         reasons.append(f'PROVIDERS:{providers}')
+    # Your own evidence counts like a publisher but is named, so nobody mistakes it for public data.
+    reasons += [f'LOCAL_REPORT:{x.split("_", 1)[1]}' for x in sorted(fresh & set(local))]
     ipsum = int(row.get('feed_ipsum_list_count') or 0) if 'feed_ipsum' in fresh else 0
     if ipsum:
         reasons.append(f'IPSUM_LISTS:{ipsum}')
@@ -2128,6 +2160,8 @@ def main():
     global VERBOSE
     VERBOSE = args.verbose
     args.network_sources = []
+    # Before automatic sources are added to args.feed.
+    args.local_labels = {'feed_' + n for n, _ in args.feed} | {'report_' + n for n, _ in args.report}
     args.columns = [c.strip() for c in args.columns.split(',') if c.strip()] if args.columns else None
     addresses = None
     if len(args.input) > 1 or is_address(args.input[0]):
@@ -2472,6 +2506,7 @@ def run(args, p):
             [] if args.allow_unchecked_guards else unchecked,
             args.block_min_providers,
             args.block_min_ipsum,
+            args.local_labels,
         )
         row['block_suggestion'] = suggestion
         row['block_reasons'] = '|'.join(reasons)
