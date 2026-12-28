@@ -5,12 +5,14 @@
 import csv
 import gzip
 import hashlib
+import http.client
 import importlib.util
 import io
 import ipaddress
 import json
 import os
 import random
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -919,6 +921,95 @@ class CTIEnrichTests(unittest.TestCase):
         self.assertNotEqual(
             self.cli(self.input, *replay, "--blocklist", "b.txt", "-o", "c.csv").returncode, 0
         )
+
+    def test_own_evidence_is_named(self):
+        own = self.root / "soc.txt"
+        own.write_text("8.8.4.1\n8.8.4.2\n")
+        got = self.decide(["8.8.4.1", "8.8.4.2"], "--report", f"soc={own}", cins_army=b"8.8.4.2\n")
+        self.assertEqual(got["8.8.4.1"], ("REVIEW", "LOCAL_REPORT:soc", "INBOUND|OUTBOUND"))
+        self.assertEqual(got["8.8.4.2"], ("BLOCK_CANDIDATE", "PROVIDERS:1|LOCAL_REPORT:soc", "INBOUND"))
+        got = self.decide(
+            ["8.8.4.1"], "--feed", f"soc={own}", "--block-min-providers", "1", cins_army=b"9.9.9.9\n"
+        )
+        self.assertEqual(got["8.8.4.1"], ("BLOCK_CANDIDATE", "LOCAL_REPORT:soc", "INBOUND|OUTBOUND"))
+
+    def test_summary_lists_only_shared_networks(self):
+        self.put_snapshot("ipsum", b"8.8.4.1\t9\n")
+        self.put_snapshot(
+            "ip2asn",
+            gzip.compress(b"8.8.4.0\t8.8.4.255\t64496\tZZ\tShared\n9.9.9.0\t9.9.9.255\t64497\tZZ\tAlone\n"),
+        )
+        result = self.cli(
+            "8.8.4.1", "8.8.4.2", "9.9.9.9", "--auto-source", "ipsum", "--auto-source", "ip2asn"
+        )
+        self.assertIn("Network: AS64496 Shared, 2 IPs", result.stderr)
+        self.assertNotIn("Alone", result.stderr)
+
+
+class DownloadTests(unittest.TestCase):
+    """Cut transfers must resume or fail with a message that says what happened."""
+
+    def setUp(self):
+        self.path = Path(tempfile.mkdtemp()) / "f"
+        self.addCleanup(shutil.rmtree, self.path.parent)
+
+    def serve(self, *replies):
+        """Patch the opener with canned (status, headers, body, cut_after) replies."""
+        requests = []
+
+        class Response(io.BytesIO):
+            def __init__(self, status, headers, body, cut):
+                super().__init__(body[:cut] if cut is not None else body)
+                self.status, self.headers, self.cut = status, headers, cut
+
+            def read(self, n=-1):
+                chunk = super().read(n)
+                if not chunk and self.cut is not None:
+                    raise http.client.IncompleteRead(b"")
+                return chunk
+
+        def fake_open(request, timeout):
+            requests.append(request.get_header("Range"))
+            return Response(*replies[len(requests) - 1])
+
+        patcher = patch.object(cti.OPENER, "open", side_effect=fake_open)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return requests
+
+    def test_cut_transfer_resumes_with_range(self):
+        body = bytes(range(256)) * 4000
+        cut = 600_000
+        requests = self.serve(
+            (200, {"Content-Length": str(len(body))}, body, cut),
+            (206, {"Content-Length": str(len(body) - cut)}, body[cut:], None),
+        )
+        self.assertEqual(cti.stream_download("https://x/f", self.path), len(body))
+        self.assertEqual(self.path.read_bytes(), body)
+        self.assertEqual(requests, [None, f"bytes={cut}-"])
+
+    def test_server_without_ranges_restarts_from_zero(self):
+        body = b"x" * 1000
+        self.serve(
+            (200, {"Content-Length": "1000"}, body, 400), (200, {"Content-Length": "1000"}, body, None)
+        )
+        self.assertEqual(cti.stream_download("https://x/f", self.path), 1000)
+        self.assertEqual(self.path.read_bytes(), body)
+
+    def test_repeated_cuts_explain_the_failure(self):
+        body = b"x" * 2_000_000
+        self.serve(*[(200, {"Content-Length": "2000000"}, body, 500_000)] * 3)
+        with self.assertRaisesRegex(ValueError, r"connection closed after 0\.5 of 2\.0 MB, 3 attempts"):
+            cti.stream_download("https://x/f", self.path)
+
+    def test_failure_messages_never_show_the_key(self):
+        cache = cti.Cache.__new__(cti.Cache)
+        cache.key = "s3cr+t/key"
+        message = cache.describe(OSError("GET https://a/s3cr%2Bt%2Fkey/x failed, key s3cr+t/key"))
+        self.assertNotIn("s3cr", message)
+        self.assertTrue(message.startswith("OSError: "))
+        error = urllib.error.HTTPError("https://a/s3cr+t/key", 401, "Unauthorized", {}, None)
+        self.assertEqual(cache.describe(error), "HTTP 401: HTTP Error 401: Unauthorized")
 
 
 if __name__ == "__main__":

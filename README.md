@@ -78,6 +78,7 @@ of these is true:
 | Reason | Meaning |
 |---|---|
 | `SPAMHAUS_DROP`, `PROVIDERS:n`, `IPSUM_LISTS:n` | Evidence found. Lists from one publisher count once |
+| `LOCAL_REPORT:name` | Your own `--feed` or `--report` file lists it. Counts as one publisher |
 | `MALWARE_SERVER:source` | Confirmed and recent. `MALWARE_SERVER_WEAK` means low confidence or offline |
 | `STALE_EVIDENCE` | Some matches were ignored: old cache, stalled publisher, or a ThreatFox/URLhaus record older than 30 days (`--block-max-ioc-age-days`) |
 | `AOF_REPORTED`, `AOF_CONSOLE`, `AOF_CONSOLE_PAST` | Link to an agentic offensive framework. See below |
@@ -208,6 +209,7 @@ cmp first.csv again.csv
 | `WARNING: n sources come from an old cache` | Run without `--offline`, or with `--refresh` |
 | Many `GUARD_NOT_CHECKED` | Include `aws_ranges`, `cloudflare4`, `cloudflare6` and `googlebot` in the run |
 | Invalid IP near line N | Remove ports, CIDRs or hostnames from the input |
+| `connection closed after X of Y MB` | The server cut the transfer three times. Run again later, or add `--stale-if-error` to use the cached copy |
 | SQLite index error | Run again with `--rebuild-index` |
 | Cache too large | Delete `indexes-*` in the cache directory; indexes are rebuilt when needed |
 
@@ -218,7 +220,8 @@ python3 -m unittest discover -s tests
 python3 tests/benchmark_synthetic.py
 ```
 
-Tests run offline on synthetic data. They check that the SQLite and scan engines
+Tests run offline on synthetic data, on Python 3.10 to 3.14, for every push and
+pull request. They check that the SQLite and scan engines
 write identical bytes.
 
 ## License
